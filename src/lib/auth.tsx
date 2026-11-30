@@ -1,6 +1,7 @@
 import { MonitorErrors } from '@/components/monitor-errors'
 import { api } from './api'
 import { useEffect, useState, createContext, useContext } from 'react'
+import { useRouter } from '@tanstack/react-router'
 import {
   getUser,
   signup,
@@ -24,7 +25,9 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const [password, setPassword] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
-  const [googleEnabled, setGoogleEnabled] = useState(false)
+  const router = useRouter()
+  // null = Identity settings not loaded yet; false = Google not enabled in Identity.
+  const [googleEnabled, setGoogleEnabled] = useState<boolean | null>(null)
   const [googleBusy, setGoogleBusy] = useState(false)
   useEffect(() => {
     // Re-enable the Google button if the user comes back (browser Back) from Google.
@@ -52,6 +55,14 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         if (failed) setMessage(failed)
         const result = await handleAuthCallback()
         if (result?.type === 'recovery') setMode('reset')
+        if (result?.type === 'oauth') {
+          // Return Google users to the StudySphere page they started from.
+          const back = sessionStorage.getItem(OAUTH_RETURN_KEY)
+          sessionStorage.removeItem(OAUTH_RETURN_KEY)
+          const here = window.location.pathname + window.location.search
+          if (back && /^\/(?![/\\])/.test(back) && back !== here)
+            router.history.replace(back)
+        }
         const user = await getUser()
         setUserId(user?.id ?? '')
       } catch {
@@ -63,6 +74,8 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       }
     })()
     return off
+    // Runs once on page load to process the Identity callback.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   async function submit(e: React.FormEvent) {
     e.preventDefault()
@@ -141,7 +154,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           analytics. Activity is retained for 90 days and admin audit records
           for 365 days. Private notes, files, and AI conversations are excluded.
         </p>
-        {googleEnabled && (mode === 'login' || mode === 'signup') && (
+        {(mode === 'login' || mode === 'signup') && (
           <>
             <Button
               type="button"
@@ -151,10 +164,20 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
               aria-busy={googleBusy}
               onClick={() => {
                 if (busy) return
+                if (googleEnabled === false) {
+                  setMessage(
+                    'Google sign-in is not enabled for StudySphere yet. Please use your email and password for now.',
+                  )
+                  return
+                }
                 setBusy(true)
                 setGoogleBusy(true)
                 setMessage('')
                 try {
+                  sessionStorage.setItem(
+                    OAUTH_RETURN_KEY,
+                    window.location.pathname + window.location.search,
+                  )
                   oauthLogin('google')
                 } catch (error) {
                   // The SDK always throws after it starts the redirect; that is not a failure.
@@ -165,10 +188,9 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
                     return
                   setBusy(false)
                   setGoogleBusy(false)
+                  sessionStorage.removeItem(OAUTH_RETURN_KEY)
                   setMessage(
-                    error instanceof Error
-                      ? error.message
-                      : 'Google sign-in is unavailable.',
+                    'Google sign-in is unavailable right now. Please try again or use your email and password.',
                   )
                 }
               }}
@@ -257,6 +279,8 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     </main>
   )
 }
+
+const OAUTH_RETURN_KEY = 'studysphere-oauth-return'
 
 // Reads and clears an OAuth error returned in the URL hash. Only a fixed message is shown.
 function oauthError() {
