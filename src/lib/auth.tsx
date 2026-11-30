@@ -25,6 +25,18 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [googleEnabled, setGoogleEnabled] = useState(false)
+  const [googleBusy, setGoogleBusy] = useState(false)
+  useEffect(() => {
+    // Re-enable the Google button if the user comes back (browser Back) from Google.
+    const onShow = (e: PageTransitionEvent) => {
+      if (e.persisted) {
+        setGoogleBusy(false)
+        setBusy(false)
+      }
+    }
+    window.addEventListener('pageshow', onShow)
+    return () => window.removeEventListener('pageshow', onShow)
+  }, [])
   useEffect(() => {
     // Only offer Google when it is enabled as an external provider in Identity.
     getSettings()
@@ -35,6 +47,9 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     const off = onAuthChange((_event, user) => setUserId(user?.id ?? ''))
     void (async () => {
       try {
+        // Identity redirects back with #error=… when Google sign-in is cancelled or fails.
+        const failed = oauthError()
+        if (failed) setMessage(failed)
         const result = await handleAuthCallback()
         if (result?.type === 'recovery') setMode('reset')
         const user = await getUser()
@@ -133,13 +148,23 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
               variant="outline"
               className="w-full gap-2"
               disabled={busy}
+              aria-busy={googleBusy}
               onClick={() => {
+                if (busy) return
                 setBusy(true)
+                setGoogleBusy(true)
                 setMessage('')
                 try {
                   oauthLogin('google')
                 } catch (error) {
+                  // The SDK always throws after it starts the redirect; that is not a failure.
+                  if (
+                    error instanceof Error &&
+                    error.message.startsWith('Redirecting')
+                  )
+                    return
                   setBusy(false)
+                  setGoogleBusy(false)
                   setMessage(
                     error instanceof Error
                       ? error.message
@@ -148,8 +173,15 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
                 }
               }}
             >
-              <GoogleIcon />
-              Continue with Google
+              {googleBusy ? (
+                <span
+                  aria-hidden="true"
+                  className="size-4 animate-spin rounded-full border-2 border-current border-t-transparent"
+                />
+              ) : (
+                <GoogleIcon />
+              )}
+              {googleBusy ? 'Redirecting to Google…' : 'Continue with Google'}
             </Button>
             <div className="my-5 flex items-center gap-3 text-xs text-muted-foreground">
               <span className="h-px flex-1 bg-border" />
@@ -207,6 +239,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
               key={m}
               variant="ghost"
               size="sm"
+              disabled={busy}
               onClick={() => {
                 setMode(m)
                 setMessage('')
@@ -223,6 +256,21 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       </div>
     </main>
   )
+}
+
+// Reads and clears an OAuth error returned in the URL hash. Only a fixed message is shown.
+function oauthError() {
+  const params = new URLSearchParams(window.location.hash.slice(1))
+  const error = params.get('error')
+  if (!error) return ''
+  window.history.replaceState(
+    null,
+    '',
+    window.location.pathname + window.location.search,
+  )
+  return error === 'access_denied'
+    ? 'Google sign-in was cancelled. Please try again or use your email and password.'
+    : 'Google sign-in could not be completed. Please try again or use your email and password.'
 }
 
 function GoogleIcon() {
