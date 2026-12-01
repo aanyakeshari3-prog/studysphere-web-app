@@ -10,7 +10,8 @@ import {
   HttpError,
   errorResponse,
 } from '../lib/admin-core'
-import { settings } from '../lib/monitoring'
+import { csvCell, settings } from '../lib/monitoring'
+export { csvCell } from '../lib/monitoring'
 const price = z
   .object({
     provider: z.enum(['openai']),
@@ -36,11 +37,6 @@ const settingsSchema = z
     pricing: z.array(price).max(1),
   })
   .strict()
-export function csvCell(value: unknown) {
-  let s = value == null ? '' : String(value)
-  if (/^[\s]*[=+\-@\t\r]/.test(s)) s = "'" + s
-  return '"' + s.replaceAll('"', '""') + '"'
-}
 export default async (req: Request) => {
   try {
     const user = await getUser()
@@ -130,7 +126,7 @@ export default async (req: Request) => {
             reopen: 'resolved_at=NULL',
           }[d.action]
           const result = await client.query(
-            `UPDATE monitor_issues SET ${assignment} WHERE id=$1 RETURNING id`,
+            `UPDATE monitor_issues SET ${assignment} WHERE id=$1 AND rule_key IS NULL RETURNING id`,
             [d.id],
           )
           if (!result.rows.length) throw new HttpError(404, 'Event not found.')
@@ -189,7 +185,7 @@ export default async (req: Request) => {
       ? `SELECT id,NULL::text AS user_id,category,feature,NULL::text AS provider,NULL::text AS model,
       CASE WHEN resolved_at IS NULL THEN 'unresolved' ELSE 'resolved' END AS status,http_status,NULL::int AS duration_ms,
       NULL::int AS input_tokens,NULL::int AS output_tokens,NULL::int AS cached_tokens,NULL::int AS bytes,NULL::text AS file_type,
-      message AS code,environment,last_seen AS created_at,severity,occurrences,read_at,resolved_at FROM monitor_issues WHERE kind='${view === 'errors' ? 'error' : 'notification'}'`
+      message AS code,environment,last_seen AS created_at,severity,occurrences,read_at,resolved_at FROM monitor_issues WHERE rule_key IS NULL AND kind='${view === 'errors' ? 'error' : 'notification'}'`
       : view === 'security'
         ? `SELECT id,user_id,feature AS category,type AS feature,NULL::text AS provider,NULL::text AS model,status,NULL::int AS http_status,NULL::int AS duration_ms,NULL::int AS input_tokens,NULL::int AS output_tokens,NULL::int AS cached_tokens,NULL::int AS bytes,NULL::text AS file_type,NULL::text AS code,'server'::text AS environment,created_at,CASE WHEN status='failure' THEN 'medium' ELSE 'informational' END AS severity,1 AS occurrences,NULL::timestamptz AS read_at,NULL::timestamptz AS resolved_at FROM activity_events WHERE feature IN ('authentication','account')
       UNION ALL SELECT id,admin_id,'administration',action,NULL,NULL,result,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,'server',created_at,'informational',1,NULL,NULL FROM admin_audit

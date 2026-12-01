@@ -107,8 +107,10 @@ export const defaults = {
     cached: number
   }[],
 }
-export async function settings() {
-  const { rows } = await pool().query(
+export async function settings(
+  db: Pick<ReturnType<typeof pool>, 'query'> = pool(),
+) {
+  const { rows } = await db.query(
     "SELECT value FROM admin_state WHERE key='monitor_settings'",
   )
   return { ...defaults, ...rows[0]?.value } as typeof defaults
@@ -116,31 +118,15 @@ export async function settings() {
 export async function evaluateAlerts() {
   const config = await settings()
   const { rows } = await pool().query(`SELECT
-    (SELECT count(*) FROM activity_events WHERE type='login.failed' AND created_at>now()-interval '15 minutes')::int AS logins,
-    count(*) FILTER(WHERE category='api' AND http_status=403)::int AS authz,
     count(*) FILTER(WHERE category='api' AND http_status>=500)::int AS errors,
     count(*) FILTER(WHERE category='storage' AND feature='upload' AND status='failure')::int AS uploads,
     count(*) FILTER(WHERE category='ai' AND status='failure')::int AS ai,
     count(*) FILTER(WHERE category='api')::int AS volume,
-    (SELECT count(*) FROM admin_audit WHERE created_at>now()-interval '15 minutes' AND action NOT IN ('admin.login','monitor.issue.read'))::int AS admins,
-    (SELECT count(*) FROM monitor_events WHERE category='ai' AND created_at>=date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::int AS daily_ai,
-    (SELECT coalesce(sum(size),0) FROM documents)::float8 AS bytes
+    (SELECT count(*) FROM admin_audit WHERE created_at>now()-interval '15 minutes' AND action NOT IN ('admin.login','monitor.issue.read','report.generate','report.csv','report.print','alert.evaluate'))::int AS admins
     FROM monitor_events WHERE created_at>now()-interval '15 minutes'`)
   const r = rows[0]
   if (!r) return
   const rules: [boolean, string, string, string][] = [
-    [
-      r.logins >= config.failedLogins,
-      'security',
-      'authentication',
-      'Repeated failed login attempts in 15 minutes; review before drawing conclusions.',
-    ],
-    [
-      r.authz >= config.authorizationFailures,
-      'security',
-      'authorization',
-      'Repeated authorization failures in 15 minutes.',
-    ],
     [
       r.errors >= config.apiErrors,
       'performance',
@@ -160,12 +146,6 @@ export async function evaluateAlerts() {
       'AI failures exceeded the 15-minute threshold.',
     ],
     [
-      r.daily_ai >= config.aiDailyRequests,
-      'ai',
-      'usage',
-      'Daily AI requests exceeded the configured threshold.',
-    ],
-    [
       r.volume >= config.requestVolume,
       'security',
       'request-volume',
@@ -176,14 +156,6 @@ export async function evaluateAlerts() {
       'security',
       'administration',
       'Administrative actions exceeded the 15-minute threshold; review audit logs.',
-    ],
-    [
-      config.storageQuotaBytes > 0 &&
-        (r.bytes / config.storageQuotaBytes) * 100 >=
-          config.storageWarningPercent,
-      'storage',
-      'quota',
-      'Stored document bytes approached the configured planning quota.',
     ],
   ]
   for (const [trigger, category, feature, message] of rules)
@@ -200,7 +172,7 @@ export async function evaluateAlerts() {
 
 // Wrap APIs which have their own authorization lifecycle (login and administration).
 export function observe<Args extends unknown[]>(
-  feature: 'auth-access' | 'admin',
+  feature: 'auth-access' | 'admin' | 'owner-operations',
   handler: (req: Request, ...args: Args) => Promise<Response>,
 ) {
   return async (req: Request, ...args: Args) => {
@@ -215,4 +187,11 @@ export function observe<Args extends unknown[]>(
     })
     return response
   }
+}
+
+export function csvCell(value: unknown) {
+  let cell = value == null ? '' : String(value)
+  if (typeof value !== 'number' && /^[\s]*[=+\-@\t\r]/.test(cell))
+    cell = "'" + cell
+  return '"' + cell.replaceAll('"', '""') + '"'
 }

@@ -6,6 +6,7 @@ import {
   jsonb,
   timestamp,
   index,
+  primaryKey,
 } from 'drizzle-orm/pg-core'
 export const workspaces = pgTable('workspaces', {
   userId: text('user_id').primaryKey(),
@@ -121,6 +122,7 @@ export const monitorEvents = pgTable(
   (t) => [
     index('monitor_events_category_time_idx').on(t.category, t.createdAt),
     index('monitor_events_user_time_idx').on(t.userId, t.createdAt),
+    index('monitor_events_time_idx').on(t.createdAt),
   ],
 )
 export const monitorIssues = pgTable(
@@ -138,6 +140,9 @@ export const monitorIssues = pgTable(
     occurrences: integer('occurrences').notNull().default(1),
     readAt: timestamp('read_at', { withTimezone: true }),
     resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    ruleKey: text('rule_key'),
+    dismissedAt: timestamp('dismissed_at', { withTimezone: true }),
+    recoveredAt: timestamp('recovered_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -145,5 +150,74 @@ export const monitorIssues = pgTable(
       .notNull()
       .defaultNow(),
   },
-  (t) => [index('monitor_issues_kind_time_idx').on(t.kind, t.lastSeen)],
+  (t) => [
+    index('monitor_issues_kind_time_idx').on(t.kind, t.lastSeen),
+    index('monitor_issues_rule_time_idx').on(
+      t.environment,
+      t.ruleKey,
+      t.lastSeen,
+    ),
+  ],
+)
+
+export const supportRequests = pgTable(
+  'support_requests',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    title: text('title').notNull(),
+    message: text('message').notNull(),
+    category: text('category').notNull(),
+    priority: text('priority').notNull().default('normal'),
+    status: text('status').notNull().default('new'),
+    internalNote: text('internal_note').notNull().default(''),
+    revision: integer('revision').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('support_requests_updated_idx').on(table.updatedAt, table.id),
+    index('support_requests_user_idx').on(table.userId),
+  ],
+)
+
+export const announcements = pgTable(
+  'announcements',
+  {
+    id: text('id').primaryKey(),
+    title: text('title').notNull(),
+    message: text('message').notNull(),
+    audience: text('audience').notNull(),
+    groups: text('groups').array().notNull(),
+    status: text('status').notNull(),
+    publishAt: timestamp('publish_at', { withTimezone: true }),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    revision: integer('revision').notNull().default(0),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('announcements_status_publish_idx').on(table.status, table.publishAt),
+  ],
+)
+
+export const announcementReceipts = pgTable(
+  'announcement_receipts',
+  {
+    announcementId: text('announcement_id')
+      .notNull()
+      .references(() => announcements.id, { onDelete: 'cascade' }),
+    userId: text('user_id').notNull(),
+    seenAt: timestamp('seen_at', { withTimezone: true }).notNull().defaultNow(),
+    dismissedAt: timestamp('dismissed_at', { withTimezone: true }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.announcementId, table.userId] }),
+    index('announcement_receipts_user_idx').on(table.userId),
+  ],
 )

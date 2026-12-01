@@ -15,6 +15,11 @@ import {
   Select,
 } from './admin-ui'
 import { Overview } from './overview'
+import {
+  OwnerOperations,
+  ownerSections,
+  type OwnerSection,
+} from './owner-sections'
 import { useEffect, useState } from 'react'
 import {
   Activity,
@@ -35,6 +40,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '@/lib/api'
+import { ownerEndpoint } from '@/lib/phase-three-api'
 import { useAuth } from '@/lib/auth'
 import type { AdminUser, AdminEvent, AdminOverview } from '@/lib/admin-types'
 import { useStore } from '@/lib/store'
@@ -54,12 +60,21 @@ import { toast } from 'sonner'
 import { Toaster } from '@/components/ui/sonner'
 
 type Section =
-  MonitoringSection | 'overview' | 'users' | 'events' | 'analytics' | 'audit'
+  | MonitoringSection
+  | OwnerSection
+  | 'overview'
+  | 'users'
+  | 'events'
+  | 'analytics'
+  | 'audit'
+const ownerOnly = (section: string | null) =>
+  [...monitoringSections, ...ownerSections].some((item) => item.id === section)
 const sections: { id: Section; label: string; icon: typeof Users }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'users', label: 'User management', icon: Users },
   { id: 'events', label: 'Activity logs', icon: Activity },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+  ...ownerSections,
   ...monitoringSections
     .filter((s) => !['notifications', 'settings'].includes(s.id))
     .map((s) => ({ ...s, icon: Activity })),
@@ -98,8 +113,8 @@ export function AdminDashboard({
         typeof window === 'undefined'
           ? null
           : new URLSearchParams(window.location.search).get('section')
-      return monitoringSections.some((s) => s.id === selected)
-        ? (selected as MonitoringSection)
+      return ownerOnly(selected)
+        ? (selected as MonitoringSection | OwnerSection)
         : initialSection
     }),
     [mobile, setMobile] = useState(false)
@@ -138,6 +153,7 @@ export function AdminDashboard({
     [syncing, setSyncing] = useState(false)
   const [notifications, setNotifications] = useState(false),
     [profile, setProfile] = useState(false)
+  const [alertCount, setAlertCount] = useState<number | undefined>()
   useEffect(() => {
     const abort = new AbortController()
     void api<typeof me>('/api/admin?view=me', { signal: abort.signal })
@@ -154,6 +170,28 @@ export function AdminDashboard({
     return () => abort.abort()
   }, [])
   useEffect(() => {
+    if (me?.role !== 'owner' || section === 'alerts') return
+    const controller = new AbortController()
+    function check() {
+      if (document.visibilityState === 'hidden') return
+      void api<{ unread: number }>(`${ownerEndpoint}?view=alerts-unread`, {
+        signal: controller.signal,
+      })
+        .then(({ unread }) => {
+          if (!controller.signal.aborted) setAlertCount(unread)
+        })
+        .catch(() => {})
+    }
+    check()
+    const timer = window.setInterval(check, 60000)
+    window.addEventListener('focus', check)
+    return () => {
+      controller.abort()
+      window.clearInterval(timer)
+      window.removeEventListener('focus', check)
+    }
+  }, [me?.role, section])
+  useEffect(() => {
     const timer = setTimeout(() => {
       setQuery(q)
       setPage(1)
@@ -161,7 +199,7 @@ export function AdminDashboard({
     return () => clearTimeout(timer)
   }, [q])
   useEffect(() => {
-    if (!me || monitoringSections.some((s) => s.id === section)) return
+    if (!me || ownerOnly(section)) return
     const abort = new AbortController(),
       params = new URLSearchParams({
         view: section,
@@ -237,7 +275,7 @@ export function AdminDashboard({
     return () => abort.abort()
   }, [me, initialUserId])
   function navigate(next: Section) {
-    if (monitoringSections.some((s) => s.id === next)) {
+    if (ownerOnly(next)) {
       window.location.assign('/admin?section=' + next)
       return
     }
@@ -328,6 +366,7 @@ export function AdminDashboard({
       </div>
     )
   const current = sections.find((s) => s.id === section)!
+  const ownerView = ownerSections.find((item) => item.id === section)
   const canAct = (u: AdminUser) =>
     u.role !== 'owner' &&
     u.id !== me.id &&
@@ -342,11 +381,7 @@ export function AdminDashboard({
       </p>
       <nav aria-label="Administration" className="space-y-1">
         {sections
-          .filter(
-            (s) =>
-              me.role === 'owner' ||
-              !monitoringSections.some((m) => m.id === s.id),
-          )
+          .filter((s) => me.role === 'owner' || !ownerOnly(s.id))
           .map((s) => (
             <button
               key={s.id}
@@ -378,7 +413,7 @@ export function AdminDashboard({
     </>
   )
   return (
-    <div className="flex min-h-screen bg-background">
+    <div className="owner-admin-shell flex min-h-screen bg-background">
       <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col overflow-y-auto border-r bg-card p-5 lg:flex">
         {nav}
       </aside>
@@ -403,7 +438,7 @@ export function AdminDashboard({
           />
         </div>
       )}
-      <div className="min-w-0 flex-1">
+      <div className="owner-admin-main min-w-0 flex-1">
         <header className="flex h-20 items-center gap-3 border-b bg-card px-5 sm:px-8">
           <Button
             className="lg:hidden"
@@ -444,15 +479,28 @@ export function AdminDashboard({
               <Button
                 variant="ghost"
                 size="icon"
-                aria-label="Notifications"
-                aria-expanded={notifications}
+                aria-label={
+                  me.role === 'owner'
+                    ? `Alerts${alertCount ? `: ${alertCount} unread` : ''}`
+                    : 'Notifications'
+                }
+                aria-expanded={me.role === 'owner' ? undefined : notifications}
+                className="relative"
                 onClick={() =>
                   me.role === 'owner'
-                    ? navigate('notifications')
+                    ? navigate('alerts')
                     : setNotifications(!notifications)
                 }
               >
                 <Bell className="size-4" />
+                {me.role === 'owner' && !!alertCount && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute -top-1 -right-1 grid min-h-4 min-w-4 place-items-center rounded-full bg-primary px-0.5 text-[9px] font-bold text-primary-foreground"
+                  >
+                    {alertCount > 99 ? '99+' : alertCount}
+                  </span>
+                )}
               </Button>
               {notifications && (
                 <div className="absolute right-0 z-20 w-72 rounded-xl border bg-card p-4 text-xs shadow-lg">
@@ -493,7 +541,7 @@ export function AdminDashboard({
           </div>
         </header>
         <main className="mx-auto max-w-[1500px] space-y-6 p-5 sm:p-8">
-          <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="owner-admin-heading flex flex-wrap items-end justify-between gap-4">
             <div>
               <p className="mb-2 text-[10px] font-bold tracking-[.2em] text-primary">
                 STUDYSPHERE / ADMINISTRATION
@@ -502,43 +550,55 @@ export function AdminDashboard({
                 {current.label}
               </h1>
               <p className="mt-2 text-sm text-muted-foreground">
-                {section === 'overview'
-                  ? 'A clear view of your learning community.'
-                  : section === 'users'
-                    ? 'Manage accounts with care and confidence.'
-                    : section === 'analytics'
-                      ? 'Understand engagement through recorded actions.'
-                      : section === 'audit'
-                        ? 'A separate record of privileged operations.'
-                        : 'Explore the actions behind the numbers.'}
+                {ownerView?.description ??
+                  (section === 'overview'
+                    ? 'A clear view of your learning community.'
+                    : section === 'users'
+                      ? 'Manage accounts with care and confidence.'
+                      : section === 'analytics'
+                        ? 'Understand engagement through recorded actions.'
+                        : section === 'audit'
+                          ? 'A separate record of privileged operations.'
+                          : 'Explore the actions behind the numbers.')}
               </p>
             </div>
-            <div className="flex gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setRefresh((v) => v + 1)}
-                disabled={
-                  loading && !monitoringSections.some((s) => s.id === section)
-                }
-              >
-                <RefreshCw
-                  className={`mr-2 size-3.5 ${loading && !monitoringSections.some((s) => s.id === section) ? 'animate-spin' : ''}`}
-                />
-                Refresh
-              </Button>
-              {me.role === 'owner' && (
+            {section !== 'reports' && (
+              <div className="flex gap-2">
                 <Button
+                  variant="outline"
                   size="sm"
-                  onClick={() => void sync()}
-                  disabled={syncing}
+                  onClick={() => setRefresh((v) => v + 1)}
+                  disabled={loading && !ownerOnly(section)}
                 >
-                  {syncing ? 'Synchronizing…' : 'Sync accounts'}
+                  <RefreshCw
+                    className={`mr-2 size-3.5 ${loading && !ownerOnly(section) ? 'animate-spin' : ''}`}
+                  />
+                  Refresh
                 </Button>
-              )}
-            </div>
+                {me.role === 'owner' && !ownerView && (
+                  <Button
+                    size="sm"
+                    onClick={() => void sync()}
+                    disabled={syncing}
+                  >
+                    {syncing ? 'Synchronizing…' : 'Sync accounts'}
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
-          {monitoringSections.some((s) => s.id === section) ? (
+          {ownerView ? (
+            me.role === 'owner' ? (
+              <OwnerOperations
+                key={section}
+                section={ownerView.id}
+                refresh={refresh}
+                onUnread={setAlertCount}
+              />
+            ) : (
+              <p role="alert">Owner access required.</p>
+            )
+          ) : monitoringSections.some((s) => s.id === section) ? (
             me.role === 'owner' ? (
               <Monitoring
                 key={section}

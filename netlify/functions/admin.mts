@@ -418,6 +418,14 @@ const handler = async (req: Request) => {
             await cleanup.query('BEGIN')
             await cleanup.query('DELETE FROM documents WHERE user_id=$1', [id])
             await cleanup.query('DELETE FROM workspaces WHERE user_id=$1', [id])
+            await cleanup.query(
+              'DELETE FROM support_requests WHERE user_id=$1',
+              [id],
+            )
+            await cleanup.query(
+              'DELETE FROM announcement_receipts WHERE user_id=$1',
+              [id],
+            )
             await cleanup.query('DELETE FROM monitor_events WHERE user_id=$1', [
               id,
             ])

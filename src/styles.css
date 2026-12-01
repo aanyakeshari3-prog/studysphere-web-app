@@ -303,3 +303,50 @@ html.dark {
   max-width: 100%;
   border-radius: 0.75rem;
 }
+@media print {
+  @page owner-analytics {
+    size: landscape;
+    margin: 12mm;
+  }
+
+  .owner-admin-shell:has(.owner-print-report) {
+    display: block;
+    min-height: 0;
+    color: #171717;
+    background: #fff;
+    page: owner-analytics;
+  }
+
+  .owner-admin-shell:has(.owner-print-report) > :not(.owner-admin-main),
+  .owner-admin-shell:has(.owner-print-report) > .owner-admin-main > header,
+  .owner-admin-shell:has(.owner-print-report) .owner-admin-heading {
+    display: none;
+  }
+
+  .owner-admin-shell:has(.owner-print-report) main,
+  .owner-print-report th,
+  .owner-print-report td {
+    padding: 0.25rem;
+    color: #171717;
+  }
+
+  .owner-print-report table {
+    overflow-wrap: anywhere;
+    font-size: 8pt;
+  }
+
+  .owner-print-report section,
+  .owner-print-report ul {
+    color: #171717;
+    background: #fff;
+    box-shadow: none;
+  }
+
+  .owner-print-report thead {
+    display: table-header-group;
+  }
+
+  .owner-print-report tr {
+    break-inside: avoid;
+  }
+}
