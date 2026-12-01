@@ -44,6 +44,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { Toaster } from '@/components/ui/sonner'
+import { AnnouncementBanners } from '@/components/workspace/engagement'
 import { Logo } from '@/components/logo'
 
 type NavPath =
@@ -363,7 +364,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     exportBackup,
     importLegacy,
   } = useStore()
-  const { signOut } = useAuth()
+  const { signOut, userId } = useAuth()
   const [menuOpen, setMenuOpen] = useState(false)
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   if (pathname === '/admin' || pathname.startsWith('/admin/'))
@@ -433,7 +434,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           )}
           {hydrated ? (
-            children
+            <>
+              {userId && <AnnouncementBanners key={userId} />}
+              {children}
+            </>
           ) : (
             <div className="flex h-[60vh] items-center justify-center">
               <div className="size-10 animate-spin rounded-full border-4 border-primary/20 border-t-primary motion-reduce:animate-none" />

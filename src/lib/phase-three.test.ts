@@ -1,0 +1,461 @@
+// @vitest-environment node
+import { readdir, readFile } from 'node:fs/promises'
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest'
+
+const mocks = vi.hoisted(() => ({
+  user: vi.fn(),
+  query: vi.fn(),
+  connect: vi.fn(),
+}))
+vi.mock('@netlify/identity', () => ({ getUser: mocks.user, admin: {} }))
+vi.mock('@netlify/database', () => ({
+  getDatabase: () => ({ pool: { query: mocks.query, connect: mocks.connect } }),
+}))
+
+import ownerOperations from '../../netlify/functions/owner-operations.mts'
+import engagement from '../../netlify/functions/engagement.mts'
+import { reportBuckets, reportSelection } from '../../netlify/lib/admin-reports'
+import { errorIncrease } from '../../netlify/lib/owner-alerts'
+import { environment } from '../../netlify/lib/monitoring'
+
+const owner = { id: 'fixture-owner' }
+const student = {
+  id: 'fixture-student',
+  roles: ['owner'],
+  userMetadata: { role: 'owner' },
+}
+const admin = { id: 'fixture-admin' }
+const origin = 'https://studysphere.test'
+const request = (path: string, payload?: object, source = origin) =>
+  new Request(
+    origin + path,
+    payload
+      ? {
+          method: 'POST',
+          headers: { origin: source, 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }
+      : undefined,
+  )
+const ownerRequest = (query: string, payload?: object) =>
+  ownerOperations(request(`/api/owner-operations?${query}`, payload))
+
+describe('Phase 3A authorization and calculations', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    vi.stubEnv('STUDYSPHERE_OWNER_USER_ID', owner.id)
+    mocks.query.mockResolvedValue({ rows: [] })
+    mocks.user.mockResolvedValue(null)
+  })
+
+  it('rejects anonymous sessions before reading features or exporting', async () => {
+    expect((await ownerRequest('view=alerts')).status).toBe(401)
+    expect((await ownerRequest('range=7', { action: 'csv' })).status).toBe(401)
+    expect((await engagement(request('/api/engagement'))).status).toBe(401)
+    expect(
+      mocks.query.mock.calls.every(([sql]) =>
+        sql.startsWith('INSERT INTO monitor_'),
+      ),
+    ).toBe(true)
+  })
+
+  it('rejects students and delegated admins for all Owner reads and writes', async () => {
+    for (const identity of [student, admin]) {
+      mocks.user.mockResolvedValue(identity)
+      mocks.query.mockImplementation(async (sql: string) => ({
+        rows: sql.startsWith('SELECT id,role,status')
+          ? [
+              {
+                role: identity === admin ? 'admin' : 'student',
+                status: 'active',
+              },
+            ]
+          : [],
+      }))
+      for (const view of [
+        'alerts',
+        'alerts-unread',
+        'support',
+        'announcements',
+      ])
+        expect((await ownerRequest(`view=${view}&role=owner`)).status).toBe(403)
+      for (const action of [
+        'rule',
+        'alert',
+        'evaluate',
+        'support',
+        'save-announcement',
+        'archive-announcement',
+        'report',
+        'csv',
+        'print',
+      ])
+        expect((await ownerRequest('', { action })).status).toBe(403)
+    }
+  })
+
+  it('denies suspended owners and cross-origin authenticated mutations', async () => {
+    mocks.user.mockResolvedValue(owner)
+    mocks.query.mockResolvedValue({
+      rows: [{ role: 'student', status: 'suspended' }],
+    })
+    expect((await ownerRequest('view=alerts')).status).toBe(403)
+    mocks.query.mockResolvedValue({
+      rows: [{ role: 'student', status: 'active' }],
+    })
+    expect(
+      (
+        await ownerOperations(
+          request(
+            '/api/owner-operations',
+            { action: 'print' },
+            'https://unrelated.test',
+          ),
+        )
+      ).status,
+    ).toBe(403)
+    expect(mocks.connect).not.toHaveBeenCalled()
+  })
+
+  it('builds contiguous UTC buckets with Monday weeks and equal comparison dates', () => {
+    const buckets = reportBuckets(
+      '2026-11-27T00:00:00Z',
+      '2026-12-03T00:00:00Z',
+      'week',
+    )
+    expect(
+      buckets
+        .filter((row) => row.series === 'current' && !row.summary)
+        .map((row) => row.start.slice(0, 10)),
+    ).toEqual(['2026-11-27', '2026-11-30'])
+    expect(
+      buckets.find((row) => row.series === 'previous' && row.summary)?.start,
+    ).toBe('2026-11-21T00:00:00.000Z')
+    expect(
+      reportBuckets('2026-10-31T00:00:00Z', '2026-12-03T00:00:00Z', 'month')
+        .filter((row) => row.series === 'current' && !row.summary)
+        .map((row) => row.end.slice(0, 10)),
+    ).toEqual(['2026-11-01', '2026-12-01', '2026-12-03'])
+    expect(() =>
+      reportSelection(
+        new URLSearchParams('range=custom&from=2025-02-30&to=2025-03-01'),
+      ),
+    ).toThrow('Invalid calendar date')
+    expect(errorIncrease(4, 0)).toBe(0)
+    expect(errorIncrease(6, 0)).toBe(Infinity)
+    expect(errorIncrease(6, 4)).toBe(50)
+  })
+})
+
+type TestDatabase = {
+  exec: (sql: string) => Promise<unknown>
+  query: (
+    sql: string,
+    params?: unknown[],
+  ) => Promise<{ rows: Record<string, unknown>[] }>
+  close: () => Promise<void>
+}
+const postgresModule = process.env.PHASE3_TEST_POSTGRES_MODULE
+describe.skipIf(!postgresModule)('Phase 3A with migrated PostgreSQL', () => {
+  let db: TestDatabase
+  beforeAll(async () => {
+    const { PGlite } = (await import(postgresModule!)) as {
+      PGlite: new () => TestDatabase
+    }
+    db = new PGlite()
+    const migrations = new URL(
+      '../../netlify/database/migrations/',
+      import.meta.url,
+    )
+    for (const migration of (await readdir(migrations)).sort())
+      await db.exec(
+        await readFile(
+          new URL(`${migration}/migration.sql`, migrations),
+          'utf8',
+        ),
+      )
+  }, 30000)
+  afterAll(async () => {
+    await db?.close()
+  })
+  beforeEach(async () => {
+    vi.resetAllMocks()
+    vi.stubEnv('STUDYSPHERE_OWNER_USER_ID', owner.id)
+    mocks.user.mockResolvedValue(owner)
+    mocks.query.mockImplementation((sql: string, params?: unknown[]) =>
+      db.query(sql, params),
+    )
+    mocks.connect.mockResolvedValue({ query: mocks.query, release: vi.fn() })
+    await db.exec(`TRUNCATE admin_accounts, admin_state, admin_audit, admin_rate_limits, monitor_events, monitor_issues,
+      activity_events, announcements, announcement_receipts, support_requests`)
+    await db.query(
+      `INSERT INTO admin_accounts(id,role,registered_at,last_active)
+      VALUES ($1,'student',now(),now()),($2,'student',now()-interval '1 day',null),($3,'admin',now()-interval '12 days',now())`,
+      [owner.id, student.id, admin.id],
+    )
+  })
+
+  it('creates episodes with real measurements, deduplicates, resolves, and respects recovery and cooldown', async () => {
+    const seed = (id: string) =>
+      db.query(
+        `INSERT INTO monitor_events(id,category,feature,status,environment)
+      VALUES($1,'ai','summarize','success',$2)`,
+        [id, environment()],
+      )
+    const due = () =>
+      db.exec(
+        `UPDATE admin_state SET value=value #- '{ai-usage,lastEvaluated}' WHERE key LIKE 'phase3:alert-rules:%'`,
+      )
+    const evaluate = () => ownerRequest('', { action: 'evaluate' })
+    const alerts = async () =>
+      (await (await ownerRequest('view=alerts')).json()).rows
+    const change = (id: string, change: string) =>
+      ownerRequest('', { action: 'alert', id, change })
+    expect(
+      (
+        await ownerRequest('', {
+          action: 'rule',
+          data: {
+            key: 'ai-usage',
+            config: {
+              enabled: true,
+              threshold: 1,
+              severity: 'critical',
+              interval: 15,
+              cooldown: 60,
+            },
+          },
+        })
+      ).status,
+    ).toBe(200)
+    await seed('ai-sample')
+    expect((await evaluate()).status).toBe(200)
+    const [first] = await alerts()
+    expect(first).toMatchObject({
+      rule_key: 'ai-usage',
+      severity: 'critical',
+      read_at: null,
+      occurrences: 1,
+    })
+    expect(
+      (await (await ownerRequest('view=alerts-unread')).json()).unread,
+    ).toBe(1)
+    await due()
+    expect((await evaluate()).status).toBe(200)
+    expect(await alerts()).toMatchObject([{ id: first.id, occurrences: 2 }])
+    expect((await change(first.id, 'read')).status).toBe(200)
+    expect((await change(first.id, 'unread')).status).toBe(200)
+    expect((await change(first.id, 'resolve')).status).toBe(200)
+    await due()
+    await evaluate()
+    expect(await alerts()).toMatchObject([
+      { id: first.id, resolved_at: expect.any(String) },
+    ])
+    await db.exec("DELETE FROM monitor_events WHERE category='ai'")
+    await due()
+    await evaluate()
+    await seed('ai-returned')
+    await due()
+    await evaluate()
+    expect(await alerts()).toHaveLength(1)
+    await db.exec(
+      "UPDATE monitor_issues SET last_seen=now()-interval '2 hours',resolved_at=now()-interval '2 hours' WHERE rule_key='ai-usage'",
+    )
+    await due()
+    await evaluate()
+    const [second] = await alerts()
+    expect(second.id).not.toBe(first.id)
+    expect((await change(second.id, 'dismiss')).status).toBe(200)
+    expect(
+      (await (await ownerRequest('view=alerts&status=dismissed')).json())
+        .rows[0].id,
+    ).toBe(second.id)
+  })
+
+  it('separates support submissions from management and audits changes without message contents', async () => {
+    mocks.user.mockResolvedValue(student)
+    expect(
+      (
+        await engagement(
+          request('/api/engagement', {
+            action: 'support',
+            data: {
+              title: 'Calendar issue',
+              message: 'The preview title is clipped',
+              category: 'bug',
+              priority: 'urgent',
+            },
+          }),
+        )
+      ).status,
+    ).toBe(201)
+    expect((await ownerRequest('view=support')).status).toBe(403)
+    mocks.user.mockResolvedValue(owner)
+    const [row] = (
+      await (await ownerRequest('view=support&q=calendar&status=new')).json()
+    ).rows
+    expect(row).not.toHaveProperty('user_id')
+    expect(row.priority).toBe('normal')
+    const data = {
+      id: row.id,
+      revision: row.revision,
+      status: 'in-progress',
+      internalNote: 'Internal triage',
+      category: 'bug',
+      priority: 'high',
+    }
+    expect((await ownerRequest('', { action: 'support', data })).status).toBe(
+      200,
+    )
+    expect((await ownerRequest('', { action: 'support', data })).status).toBe(
+      409,
+    )
+    const result = await (
+      await ownerRequest('view=support&status=in-progress&priority=high')
+    ).json()
+    expect(result.rows[0]).toMatchObject({
+      status: 'in-progress',
+      internal_note: 'Internal triage',
+    })
+    const audit = await db.query(
+      "SELECT metadata FROM admin_audit WHERE action='support.update'",
+    )
+    expect(audit.rows).toEqual([
+      {
+        metadata: { status: 'in-progress', priority: 'high', category: 'bug' },
+      },
+    ])
+  })
+
+  it('publishes scheduled, targeted announcements, scopes receipts, and excludes expired or archived notices', async () => {
+    const data = {
+      title: 'Study space update',
+      message: 'Scheduled notice',
+      audience: 'groups',
+      groups: ['student'],
+      publishAt: new Date(Date.now() + 3600000).toISOString(),
+      expiresAt: new Date(Date.now() + 7200000).toISOString(),
+    }
+    const save = (data: object) =>
+      ownerRequest('', { action: 'save-announcement', data })
+    const inbox = async () =>
+      (await (await engagement(request('/api/engagement'))).json()).rows
+    const draft = await save({ ...data, status: 'draft' })
+    expect(draft.status).toBe(200)
+    const { id } = await draft.json()
+    expect(
+      (
+        await save({
+          ...data,
+          identity: { id, revision: 0 },
+          status: 'published',
+        })
+      ).status,
+    ).toBe(200)
+    mocks.user.mockResolvedValue(student)
+    expect(await inbox()).toEqual([])
+    await db.query(
+      "UPDATE announcements SET publish_at=now()-interval '1 minute' WHERE id=$1",
+      [id],
+    )
+    expect(await inbox()).toMatchObject([{ id, seen: false }])
+    mocks.user.mockResolvedValue(admin)
+    expect(await inbox()).toEqual([])
+    await engagement(request('/api/engagement', { action: 'seen', id }))
+    mocks.user.mockResolvedValue(student)
+    await engagement(request('/api/engagement', { action: 'seen', id }))
+    await engagement(request('/api/engagement', { action: 'seen', id }))
+    expect(await inbox()).toMatchObject([{ id, seen: true }])
+    await engagement(request('/api/engagement', { action: 'dismiss', id }))
+    expect(await inbox()).toEqual([])
+    mocks.user.mockResolvedValue(owner)
+    const { rows } = await (await ownerRequest('view=announcements')).json()
+    expect(rows[0]).toMatchObject({ id, seen_count: 1, dismissed_count: 1 })
+    const shown = await save({
+      ...data,
+      status: 'published',
+      audience: 'all',
+      publishAt: null,
+    })
+    const live = await shown.json()
+    expect(await inbox()).toMatchObject([{ id: live.id }])
+    await db.query(
+      "UPDATE announcements SET expires_at=now()-interval '1 second' WHERE id=$1",
+      [live.id],
+    )
+    expect(await inbox()).toEqual([])
+    expect(
+      (
+        await ownerRequest('', {
+          action: 'archive-announcement',
+          data: { id: live.id, revision: 0 },
+        })
+      ).status,
+    ).toBe(200)
+    expect(
+      (await (await ownerRequest('view=announcements&status=archived')).json())
+        .rows,
+    ).toMatchObject([{ id: live.id }])
+  })
+
+  it('calculates distinct user and telemetry metrics, exports CSV and authorizes print', async () => {
+    await db.query(
+      `INSERT INTO activity_events(id,user_id,type,feature,status,created_at) VALUES
+      ('prior',$1,'note.created','notes','success',date_trunc('day',now())-interval '1 hour'),
+      ('repeat',$1,'note.created','notes','success',now()),('repeat2',$1,'task.completed','tasks','success',now()),
+      ('new',$2,'note.created','notes','success',now())`,
+      [student.id, owner.id],
+    )
+    await db.exec(`INSERT INTO monitor_events(id,category,feature,status,environment,duration_ms,http_status,bytes,provider,model,input_tokens,output_tokens,cached_tokens) VALUES
+      ('metered','ai','summary','success','test',NULL,NULL,NULL,'openai','fixture-model',1000,300,200),
+      ('unmetered','ai','summary','failure','test',NULL,NULL,NULL,'openai','fixture-model',NULL,NULL,NULL),
+      ('api-ok','api','workspace','success','test',250,200,NULL,NULL,NULL,NULL,NULL,NULL),
+      ('api-error','api','workspace','failure','test',300,503,NULL,NULL,NULL,NULL,NULL,NULL),
+      ('inventory','health','storage-inventory','success','test',NULL,NULL,8500000000,NULL,NULL,NULL,NULL,NULL);
+      INSERT INTO admin_state(key,value) VALUES('monitor_settings','{"pricing":[{"provider":"openai","model":"fixture-model","input":2,"cached":1,"output":4}]}')`)
+    const response = await ownerRequest('range=1&group=day', {
+      action: 'report',
+    })
+    expect(response.status).toBe(200)
+    const report = await response.json()
+    const [current] = report.rows
+    expect(current).toMatchObject({
+      summary: true,
+      series: 'current',
+      active: 2,
+      returning: 1,
+      ai_requests: 2,
+      ai_tokens: 1300,
+      priced_requests: 1,
+      storage_bytes: 8500000000,
+      api_errors: 1,
+      errors: 2,
+      api_p95_ms: 250,
+      features: { notes: 2, tasks: 1 },
+    })
+    expect(current.estimated_usd).toBeCloseTo(0.003)
+    const csv = await ownerRequest('range=1&group=day', { action: 'csv' })
+    expect(csv.headers.get('content-type')).toContain('text/csv')
+    expect(csv.headers.get('cache-control')).toContain('no-store')
+    expect(await csv.text()).toContain('"8500000000"')
+    expect(
+      (await ownerRequest('range=1&group=day', { action: 'print' })).status,
+    ).toBe(200)
+    const audit = await db.query(
+      "SELECT action FROM admin_audit WHERE action LIKE 'report.%' ORDER BY action",
+    )
+    expect(audit.rows).toEqual([
+      { action: 'report.csv' },
+      { action: 'report.generate' },
+      { action: 'report.print' },
+    ])
+  })
+})

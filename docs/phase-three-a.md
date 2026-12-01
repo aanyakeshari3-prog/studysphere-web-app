@@ -1,0 +1,20 @@
+# Phase 3A: Owner automation, reports, and engagement
+
+The existing `/admin` dashboard gained four Owner-only sections. Its navigation, account administration, and Phase 2 monitoring views remain in place. The server resolves authorization from the existing Identity session and account state; a delegated admin or student cannot read these sections or export reports.
+
+## Operating the new sections
+
+- **Alerts:** The existing 15-minute health job evaluates rules against recorded telemetry. Rules cover daily AI requests, document storage against the configured planning quota, 5xx increases, failed sign-ins, access denials, high p95 API latency, and failed service probes. Actual observations create one alert per ongoing condition. Resolve or dismiss to acknowledge it; the same condition cannot create a new alert until recovery and cooldown. The header bell counts unread, non-dismissed alerts. **Evaluate due rules** reads existing data and does not run or simulate probes.
+- **Reports:** Generate a daily, Monday-based weekly, or monthly report on demand. The preceding equal-length period is included. Registrations are based on the synced Identity directory; activity and telemetry have up to 90 days of retention. AI estimates use the rate card in existing Admin settings, and storage history comes from recorded document inventory snapshots. CSV includes both periods and data definitions. Use **Print / Save as PDF** to save the displayed report through the browser print dialog.
+- **Feedback & Support:** Students submit text from **Settings & About**. The Owner can search, filter, sort, change category/priority/status, and maintain a private internal note. The inbox does not display account identifiers or automatically attach workspace content. No support reply channel or outbound email integration was available, so it does not send replies. Account deletion removes associated support submissions and announcement receipts.
+- **Announcements:** Save drafts, publish immediately or at a scheduled time, set an expiry, and archive notices. Audiences are all signed-in users, accounts registered in the past 7 days, accounts active in the past 30 days, or explicitly selected existing roles. Signed-in users can dismiss notices; counts are per account and represent recorded viewport visibility or dismissals, not guaranteed delivery. Clients refresh while the workspace is open, so new publications and archive changes may take up to two minutes to appear while a tab is active; known expirations are removed locally at the deadline.
+
+## Deploy and configure
+
+Publish through the existing Netlify workflow. The single additive migration `20261201050038_phase_three_a_owner_engagement` creates support requests, announcements, and receipts; extends monitoring issues for alert lifecycle history; and adds query indexes. All prior migrations remain unchanged. Phase 3A requires no new credentials, services, or scheduled function. It uses the already configured Owner account. Optionally set the planning quota and actual pricing in **Admin settings**, and tune thresholds in **Alerts**. Until configured, quota alerts are unavailable and unpriced AI estimates remain blank.
+
+After deploying, sign in as Owner and open `/admin`. Exercise **Alerts → Evaluate due rules**, generate a report, and verify draft/announcement behavior with an ordinary student. Scheduled evaluations rely on the existing scheduled health job; if a preview does not run that job, manual evaluation only uses metrics already captured in that preview. A database outage can prevent the service from recording telemetry or alert history.
+
+## Verification
+
+Run `npm run typecheck`, `npm run lint`, and `npm test`. The Phase 3A integration cases can also run against an isolated PostgreSQL instance by installing PGlite outside the project and setting `PHASE3_TEST_POSTGRES_MODULE` to the absolute path of its ESM entry point before running the tests. Those cases apply every migration to a temporary database; they never touch the deployed application's data.

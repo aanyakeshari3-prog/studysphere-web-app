@@ -8,7 +8,12 @@ import {
   HttpError,
 } from './admin-core'
 
-export function protectedHandler(handler: (req: Request) => Promise<Response>) {
+export function protectedHandler(
+  handler: (
+    req: Request,
+    actor: Awaited<ReturnType<typeof requireActive>>,
+  ) => Promise<Response>,
+) {
   return async (req: Request) => {
     const started = performance.now()
     const path = new URL(req.url).pathname
@@ -17,6 +22,7 @@ export function protectedHandler(handler: (req: Request) => Promise<Response>) {
       '/api/documents',
       '/api/study-ai',
       '/api/session-event',
+      '/api/engagement',
     ].includes(path)
       ? path.slice(5)
       : 'protected-api'
@@ -45,9 +51,9 @@ export function protectedHandler(handler: (req: Request) => Promise<Response>) {
       await client.query('SELECT pg_advisory_lock(hashtext($1))', [
         `account:${user.id}`,
       ])
-      await requireActive(user)
+      const actor = await requireActive(user)
       await syncAccount(user)
-      return report(await handler(req), user.id)
+      return report(await handler(req, actor), user.id)
     } catch (error) {
       return report(errorResponse(error), user.id)
     } finally {

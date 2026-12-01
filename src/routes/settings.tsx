@@ -44,6 +44,7 @@ import { PageHeader } from '@/components/page-header'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { FieldError } from '@/components/field-error'
 import { LogoMark } from '@/components/logo'
+import { FeedbackForm } from '@/components/workspace/engagement'
 
 export const Route = createFileRoute('/settings')({
   head: () => ({ meta: [{ title: 'Settings & About — StudySphere' }] }),
@@ -398,6 +399,7 @@ function SettingsPage() {
           })
         }}
       />
+      <FeedbackForm />
       <ConfirmDialog
         open={sampleOpen}
         onOpenChange={setSampleOpen}

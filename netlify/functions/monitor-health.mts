@@ -2,7 +2,8 @@ import { getSettings } from '@netlify/identity'
 import { getStore } from '@netlify/blobs'
 import type { Context } from '@netlify/functions'
 import { pool } from '../lib/admin-core'
-import { measure, issue, evaluateAlerts } from '../lib/monitoring'
+import { measure, evaluateAlerts } from '../lib/monitoring'
+import { evaluateOwnerAlerts } from '../lib/owner-alerts'
 export default async (_req: Request, context: Context) => {
   const check = async (feature: string, run: () => Promise<unknown>) => {
     const started = performance.now()
@@ -18,14 +19,6 @@ export default async (_req: Request, context: Context) => {
       status,
       durationMs: performance.now() - started,
     })
-    if (status === 'failure')
-      await issue(
-        'notification',
-        'health',
-        feature,
-        'high',
-        `${feature}: scheduled service probe failed.`,
-      ).catch(() => {})
   }
   await Promise.allSettled([
     check('database', async () => {
@@ -70,7 +63,7 @@ export default async (_req: Request, context: Context) => {
     status: 'success',
     bytes: Number(inventory.rows[0].bytes),
   })
-  await evaluateAlerts()
+  await Promise.all([evaluateAlerts(), evaluateOwnerAlerts()])
   return new Response(null, { status: 204 })
 }
 export const config = { schedule: '*/15 * * * *' }
