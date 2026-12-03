@@ -1,5 +1,9 @@
 import { useAuth } from './auth'
-import { api, exportJson } from './api'
+import { api, ApiError, exportJson } from './api'
+import {
+  applyWorkspaceProjection,
+  type PlatformStatus,
+} from './platform-operations'
 import type { Notebook, Flashcard, StudyActivity } from './types'
 import {
   createContext,
@@ -62,6 +66,12 @@ const EMPTY_DATA: AppData = {
   prefs: DEFAULT_PREFS,
 }
 
+type WorkspaceDraft = {
+  revision: number
+  data: AppData
+  workspaceProjection?: string
+}
+
 export function uid(prefix = 'id'): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }
@@ -101,6 +111,8 @@ export type SubjectInput = Omit<Subject, 'id'>
 
 interface StoreValue extends AppData {
   hydrated: boolean
+  platform: PlatformStatus | null
+  workspacePolicyChanged: boolean
   syncStatus: string
   syncError: string
   retrySave: () => void
@@ -140,6 +152,8 @@ const StoreContext = createContext<StoreValue | null>(null)
 export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [data, setData] = useState<AppData>(EMPTY_DATA)
   const [hydrated, setHydrated] = useState(false)
+  const [platform, setPlatform] = useState<PlatformStatus | null>(null)
+  const [workspaceProjection, setWorkspaceProjection] = useState('')
   const { userId } = useAuth()
   const revision = useRef(0)
   const saved = useRef<AppData | null>(null)
@@ -158,11 +172,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const resolvingConflict = useRef(false)
   useEffect(() => {
     let active = true
-    void api<{ data: Partial<AppData> | null; revision: number }>(
-      '/api/workspace',
-    )
+    void api<{
+      data: Partial<AppData> | null
+      revision: number
+      platform: PlatformStatus
+    }>('/api/workspace')
       .then((row) => {
         if (!active) return
+        const projection = row.platform?.workspaceProjection ?? ''
+        setWorkspaceProjection(projection)
+        setPlatform(row.platform ?? null)
         const loaded = {
           ...EMPTY_DATA,
           ...row.data,
@@ -173,13 +192,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setData(loaded)
         setHydrated(true)
         setSyncStatus('Saved to cloud')
-        const draft = read<{ revision: number; data: AppData } | null>(
-          cacheKey,
-          null,
-        )
+        const draft = read<WorkspaceDraft | null>(cacheKey, null)
         if (draft && JSON.stringify(draft.data) !== JSON.stringify(loaded)) {
-          if (draft.revision === row.revision) {
-            setData(draft.data)
+          if (
+            draft.revision === row.revision &&
+            (draft.workspaceProjection ?? '') === projection
+          ) {
+            setData(applyWorkspaceProjection(draft.data, projection))
             setSyncStatus('Recovering unsaved draft…')
           } else {
             if (!read(conflictKey, null)) write(conflictKey, draft)
@@ -198,6 +217,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       })
       .catch((error) => {
         if (active) {
+          if (error instanceof ApiError && error.platform)
+            setPlatform(error.platform)
           setSyncError(error.message)
           setSyncStatus('Cloud unavailable')
         }
@@ -208,13 +229,47 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [userId, cacheKey, conflictKey])
 
   useEffect(() => {
+    if (!userId) return
+    let request: AbortController | undefined
+    const check = () => {
+      if (document.visibilityState === 'hidden' || request) return
+      const current = new AbortController()
+      request = current
+      void api<PlatformStatus>('/api/platform-status', {
+        signal: current.signal,
+      })
+        .then((status) => {
+          if (!current.signal.aborted) setPlatform(status)
+        })
+        .catch(() => {})
+        .finally(() => {
+          request = undefined
+        })
+    }
+    const interval = window.setInterval(check, 60000)
+    window.addEventListener('focus', check)
+    return () => {
+      request?.abort()
+      window.removeEventListener('focus', check)
+      window.clearInterval(interval)
+    }
+  }, [userId])
+
+  const workspacePolicyChanged =
+    hydrated &&
+    !!platform &&
+    platform.workspaceProjection !== workspaceProjection
+  const maintenanceBlocked = platform?.maintenance.blocked ?? false
+
+  useEffect(() => {
     if (!hydrated || saved.current === data) return
     // Private recovery cache; the database remains the source of truth.
     recoveryAvailable.current = write(cacheKey, {
       revision: revision.current,
       data,
+      workspaceProjection,
     })
-    if (syncError) return
+    if (syncError || workspacePolicyChanged || maintenanceBlocked) return
     // The status reflects synchronization with the external cloud save queue.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setSyncStatus('Unsaved changes…')
@@ -227,7 +282,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         const result = await api<{ revision: number }>('/api/workspace', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ data: snapshot, revision: revision.current }),
+          body: JSON.stringify({
+            data: snapshot,
+            revision: revision.current,
+            workspaceProjection,
+          }),
         })
         revision.current = result.revision
         saved.current = snapshot
@@ -243,8 +302,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           }
           setSyncStatus('Saved to cloud')
         } else
-          write(cacheKey, { revision: result.revision, data: latest.current })
+          write(cacheKey, {
+            revision: result.revision,
+            data: latest.current,
+            workspaceProjection,
+          })
       } catch (error) {
+        if (error instanceof ApiError && error.platform)
+          setPlatform(error.platform)
         setSyncError(
           (error instanceof Error ? error.message : 'Cloud saving failed.') +
             (recoveryAvailable.current
@@ -258,7 +323,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       }
     }, 700)
     return () => window.clearTimeout(timer)
-  }, [data, hydrated, syncError, retry, tick, cacheKey, conflictKey])
+  }, [
+    data,
+    hydrated,
+    syncError,
+    retry,
+    tick,
+    cacheKey,
+    conflictKey,
+    workspaceProjection,
+    workspacePolicyChanged,
+    maintenanceBlocked,
+  ])
 
   useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
@@ -338,7 +414,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }))
       },
       deleteTask(id: string) {
-        setData((d) => ({ ...d, tasks: d.tasks.filter((t) => t.id !== id) }))
+        setData((d) => ({
+          ...d,
+          tasks: d.tasks.filter((t) => t.id !== id),
+        }))
       },
       restoreTask(task: Task) {
         setData((d) => ({
@@ -347,7 +426,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }))
       },
       clearCompletedTasks() {
-        setData((d) => ({ ...d, tasks: d.tasks.filter((t) => !t.completed) }))
+        setData((d) => ({
+          ...d,
+          tasks: d.tasks.filter((t) => !t.completed),
+        }))
       },
       addNote(input: NoteInput) {
         const note: Note = {
@@ -385,7 +467,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }))
       },
       purgeNote(id: string) {
-        setData((d) => ({ ...d, notes: d.notes.filter((n) => n.id !== id) }))
+        setData((d) => ({
+          ...d,
+          notes: d.notes.filter((n) => n.id !== id),
+        }))
       },
       deleteNote(id: string) {
         setData((d) => ({
@@ -462,18 +547,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       loadSampleData() {
         setData((d) => {
           const sample = buildSampleData()
-          return {
-            ...d,
-            subjects: [
-              ...d.subjects,
-              ...sample.subjects.filter(
-                (s) => !d.subjects.some((existing) => existing.id === s.id),
-              ),
-            ],
-            tasks: [...d.tasks, ...sample.tasks],
-            notes: [...d.notes, ...sample.notes],
-            classes: [...d.classes, ...sample.classes],
-          }
+          return applyWorkspaceProjection(
+            {
+              ...d,
+              subjects: [
+                ...d.subjects,
+                ...sample.subjects.filter(
+                  (s) => !d.subjects.some((existing) => existing.id === s.id),
+                ),
+              ],
+              tasks: [...d.tasks, ...sample.tasks],
+              notes: [...d.notes, ...sample.notes],
+              classes: [...d.classes, ...sample.classes],
+            },
+            workspaceProjection,
+          )
         })
       },
       resetAllData() {
@@ -483,12 +571,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }))
       },
     }
-  }, [])
+  }, [workspaceProjection])
 
   const value = useMemo<StoreValue>(
     () => ({
       ...data,
       hydrated,
+      platform,
+      workspacePolicyChanged,
       syncStatus,
       syncError,
       retrySave: () => {
@@ -498,16 +588,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       },
       recoverDraft: () => {
         const draft =
-          read<{ data: AppData } | null>(conflictKey, null) ||
-          read<{ data: AppData } | null>(cacheKey, null)
+          read<WorkspaceDraft | null>(conflictKey, null) ||
+          read<WorkspaceDraft | null>(cacheKey, null)
         if (
           draft &&
+          saved.current &&
           window.confirm(
-            'Replace the current cloud workspace with the recovered browser draft? Export a backup first.',
+            'Recover the draft over the current cloud workspace? Features unavailable in either version keep their cloud data. Export a backup first.',
           )
         ) {
           resolvingConflict.current = true
-          setData(draft.data)
+          const recovered = applyWorkspaceProjection(
+            draft.data,
+            draft.workspaceProjection ?? '',
+            saved.current,
+          )
+          setData(applyWorkspaceProjection(recovered, workspaceProjection))
           setSyncError('')
           setRetry((r) => r + 1)
         }
@@ -554,14 +650,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ...a,
             ...b.filter((x) => !a.some((y) => x.id === y.id)),
           ]
-          return {
-            ...d,
-            tasks: merge(d.tasks, read(STORAGE_KEYS.tasks, [])),
-            notes: merge(d.notes, read(STORAGE_KEYS.notes, [])),
-            subjects: merge(d.subjects, read(STORAGE_KEYS.subjects, [])),
-            classes: merge(d.classes, read(STORAGE_KEYS.classes, [])),
-            focusSessions: merge(d.focusSessions, read(STORAGE_KEYS.focus, [])),
-          }
+          return applyWorkspaceProjection(
+            {
+              ...d,
+              tasks: merge(d.tasks, read(STORAGE_KEYS.tasks, [])),
+              notes: merge(d.notes, read(STORAGE_KEYS.notes, [])),
+              subjects: merge(d.subjects, read(STORAGE_KEYS.subjects, [])),
+              classes: merge(d.classes, read(STORAGE_KEYS.classes, [])),
+              focusSessions: merge(
+                d.focusSessions,
+                read(STORAGE_KEYS.focus, []),
+              ),
+            },
+            workspaceProjection,
+          )
         })
       },
       getSubject,
@@ -570,6 +672,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [
       data,
       hydrated,
+      platform,
+      workspaceProjection,
+      workspacePolicyChanged,
       getSubject,
       actions,
       syncStatus,

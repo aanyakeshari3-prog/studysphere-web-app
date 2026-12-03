@@ -1,4 +1,5 @@
 import { observe } from '../lib/monitoring'
+import { platformRestriction, platformStatus } from '../lib/platform-operations'
 import { z } from 'zod'
 import { admin, getUser } from '@netlify/identity'
 import { getStore } from '@netlify/blobs'
@@ -26,6 +27,10 @@ const handler = async (req: Request) => {
     const actor = await requireActive(identity)
     if (!['owner', 'admin'].includes(actor.role))
       throw new HttpError(403, 'Administrator access required.')
+    if (actor.role !== 'owner') {
+      const restriction = platformRestriction(await platformStatus(actor))
+      if (restriction) return restriction
+    }
     await rateLimit(actor.id, req.method !== 'GET')
     const db = pool(),
       params = new URL(req.url).searchParams

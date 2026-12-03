@@ -1,33 +1,40 @@
 // @vitest-environment node
 import { PgDialect } from 'drizzle-orm/pg-core'
 import { vi, it, expect, beforeEach } from 'vitest'
-const { user, query, insert, update, mockDb, aiCreate } = vi.hoisted(() => {
-  const query = vi.fn()
-  const insert = vi.fn()
-  const update = vi.fn()
-  const mockDb = {
-    select: () => ({ from: () => ({ where: query }) }),
-    insert: () => ({ values: () => ({ onConflictDoNothing: insert }) }),
-    update: () => ({ set: () => ({ where: () => ({ returning: update }) }) }),
-    transaction: async (
-      fn: (tx: unknown) => Promise<unknown>,
-    ): Promise<unknown> => fn(mockDb),
-  }
-  return {
-    user: vi.fn(),
-    query,
-    insert,
-    update,
-    aiCreate: vi.fn(),
-    mockDb,
-  }
-})
+const { user, query, insert, update, set, policyQuery, mockDb, aiCreate } =
+  vi.hoisted(() => {
+    const query = vi.fn()
+    const insert = vi.fn()
+    const update = vi.fn()
+    const set = vi.fn().mockImplementation(() => ({
+      where: () => ({ returning: update }),
+    }))
+    const policyQuery = vi.fn()
+    const mockDb = {
+      select: () => ({ from: () => ({ where: query }) }),
+      insert: () => ({ values: () => ({ onConflictDoNothing: insert }) }),
+      update: () => ({ set }),
+      transaction: async (
+        fn: (tx: unknown) => Promise<unknown>,
+      ): Promise<unknown> => fn(mockDb),
+    }
+    return {
+      user: vi.fn(),
+      query,
+      insert,
+      update,
+      set,
+      policyQuery,
+      aiCreate: vi.fn(),
+      mockDb,
+    }
+  })
 vi.mock('@netlify/database', () => ({
   getDatabase: () => ({
     pool: {
       query: vi.fn().mockResolvedValue({ rows: [] }),
       connect: async () => ({
-        query: vi.fn().mockResolvedValue({ rows: [] }),
+        query: policyQuery,
         release: vi.fn(),
       }),
     },
@@ -52,6 +59,7 @@ import ai from '../../netlify/functions/study-ai.mts'
 beforeEach(() => {
   vi.clearAllMocks()
   query.mockResolvedValue([])
+  policyQuery.mockResolvedValue({ rows: [] })
   user.mockResolvedValue(null)
 })
 it('rejects anonymous reads, uploads, saves and AI requests before accessing storage', async () => {
@@ -85,10 +93,8 @@ it('scopes database reads to the authenticated account and disables caching', as
     JSON.stringify(new PgDialect().sqlToQuery(condition).params),
   ).not.toContain('someone-else')
 })
-it('rejects stale revision writes instead of overwriting a newer workspace', async () => {
-  user.mockResolvedValue({ id: 'student-one' })
-  update.mockResolvedValue([])
-  const data = {
+function emptyWorkspace() {
+  return {
     tasks: [],
     notes: [],
     subjects: [],
@@ -104,10 +110,19 @@ it('rejects stale revision writes instead of overwriting a newer workspace', asy
       dailyFocusGoal: 4,
     },
   }
+}
+
+it('rejects stale revision writes instead of overwriting a newer workspace', async () => {
+  user.mockResolvedValue({ id: 'student-one' })
+  update.mockResolvedValue([])
   const response = await workspace(
     new Request('https://study.test/api/workspace', {
       method: 'PUT',
-      body: JSON.stringify({ data, revision: 3 }),
+      body: JSON.stringify({
+        data: emptyWorkspace(),
+        revision: 3,
+        workspaceProjection: '',
+      }),
     }),
   )
   expect(response.status).toBe(409)
@@ -172,4 +187,117 @@ it('does not disclose another account document even with a supplied document ID'
   const params = new PgDialect().sqlToQuery(query.mock.calls[0][0]).params
   expect(params).toContain('student-one')
   expect(params).toContain('other-private-file')
+})
+
+function configure(features: Record<string, { enabled: boolean }>) {
+  policyQuery.mockImplementation(async (sql: string) => ({
+    rows: sql.startsWith('SELECT value')
+      ? [
+          {
+            value: {
+              version: 'initial',
+              features,
+              maintenance: {
+                enabled: false,
+                message: '',
+                startsAt: null,
+                endsAt: null,
+              },
+            },
+          },
+        ]
+      : [],
+  }))
+}
+
+it('blocks disabled document operations and AI provider calls before storage or inference', async () => {
+  user.mockResolvedValue({ id: 'student-one' })
+  configure({ documents: { enabled: false }, ai: { enabled: false } })
+  for (const method of ['GET', 'POST', 'PATCH', 'DELETE']) {
+    const response = await documents(
+      new Request('https://study.test/api/documents?id=file&download=1', {
+        method,
+      }),
+    )
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toMatchObject({
+      code: 'feature_disabled',
+    })
+  }
+  const summarize = () =>
+    new Request('https://study.test/api/study-ai', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'Summarize', content: 'Study notes' }),
+    })
+  expect((await ai(summarize())).status).toBe(503)
+  expect(aiCreate).not.toHaveBeenCalled()
+  expect(query).not.toHaveBeenCalled()
+  configure({ flashcards: { enabled: false } })
+  expect(
+    (
+      await ai(
+        new Request('https://study.test/api/study-ai', {
+          method: 'POST',
+          body: JSON.stringify({
+            action: 'Flashcards',
+            content: 'Study notes',
+          }),
+        }),
+      )
+    ).status,
+  ).toBe(503)
+  expect(aiCreate).not.toHaveBeenCalled()
+  aiCreate.mockResolvedValue({ choices: [{ message: { content: 'Summary' } }] })
+  expect((await ai(summarize())).status).toBe(200)
+})
+
+it('redacts disabled workspace slices, rejects writes to them, and restores preserved data', async () => {
+  user.mockResolvedValue({ id: 'student-one' })
+  const stored = {
+    ...emptyWorkspace(),
+    notes: [{ id: 'n', content: 'Preserved note' }],
+    notebooks: [{ id: 'b', title: 'Preserved notebook' }],
+    cards: [{ id: 'c', front: 'Preserved card' }],
+    tasks: [{ id: 't', title: 'Preserved task' }],
+  }
+  query.mockResolvedValue([{ revision: 3, data: stored }])
+  configure({
+    notes: { enabled: false },
+    flashcards: { enabled: false },
+    tasks: { enabled: false },
+  })
+  const url = 'https://study.test/api/workspace'
+  const projection = 'notes,notebooks,cards,tasks'
+  const read = await workspace(new Request(url))
+  await expect(read.json()).resolves.toMatchObject({
+    data: emptyWorkspace(),
+    platform: { workspaceProjection: projection },
+  })
+  const save = (data: unknown, workspaceProjection: string) =>
+    workspace(
+      new Request(url, {
+        method: 'PUT',
+        body: JSON.stringify({ revision: 3, data, workspaceProjection }),
+      }),
+    )
+  expect((await save(emptyWorkspace(), '')).status).toBe(409)
+  const attempted = {
+    ...emptyWorkspace(),
+    notebooks: [{ id: 'new', title: 'Forbidden', parentId: '', subjectId: '' }],
+  }
+  expect((await save(attempted, projection)).status).toBe(503)
+  expect(set).not.toHaveBeenCalled()
+  update.mockResolvedValue([{ revision: 4 }])
+  const visible = {
+    ...emptyWorkspace(),
+    prefs: { ...emptyWorkspace().prefs, theme: 'dark' },
+  }
+  expect((await save(visible, projection)).status).toBe(200)
+  expect(set.mock.calls[0]?.[0]).toMatchObject({
+    data: { ...stored, prefs: visible.prefs },
+  })
+  configure({})
+  const restored = await workspace(new Request(url))
+  await expect(restored.json()).resolves.toMatchObject({ data: stored })
+  expect((await save(visible, projection)).status).toBe(409)
 })

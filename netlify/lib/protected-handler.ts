@@ -1,5 +1,10 @@
 import { measure } from './monitoring'
 import { getUser } from '@netlify/identity'
+import type {
+  PlatformFeature,
+  PlatformStatus,
+} from '../../src/lib/platform-operations'
+import { platformRestriction, platformStatus } from './platform-operations'
 import {
   pool,
   requireActive,
@@ -12,7 +17,9 @@ export function protectedHandler(
   handler: (
     req: Request,
     actor: Awaited<ReturnType<typeof requireActive>>,
+    status: PlatformStatus,
   ) => Promise<Response>,
+  feature?: PlatformFeature,
 ) {
   return async (req: Request) => {
     const started = performance.now()
@@ -52,8 +59,11 @@ export function protectedHandler(
         `account:${user.id}`,
       ])
       const actor = await requireActive(user)
+      const status = await platformStatus(actor, client)
+      const restriction = platformRestriction(status, feature)
+      if (restriction) return restriction
       await syncAccount(user)
-      return report(await handler(req, actor), user.id)
+      return report(await handler(req, actor, status), user.id)
     } catch (error) {
       return report(errorResponse(error), user.id)
     } finally {

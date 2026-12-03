@@ -8,6 +8,7 @@ import {
   Trash2,
   LogOut,
   Cloud,
+  Construction,
 } from 'lucide-react'
 import { useAuth } from '@/lib/auth'
 import { GlobalSearch } from '@/components/workspace/global-search'
@@ -46,6 +47,11 @@ import {
 import { Toaster } from '@/components/ui/sonner'
 import { AnnouncementBanners } from '@/components/workspace/engagement'
 import { Logo } from '@/components/logo'
+import {
+  featureIds,
+  platformFeatures,
+  type PlatformFeature,
+} from '@/lib/platform-operations'
 
 type NavPath =
   | '/'
@@ -67,6 +73,17 @@ interface NavItem {
   label: string
   short: string
   icon: LucideIcon
+}
+
+const routeFeatures: Partial<Record<string, PlatformFeature>> = {
+  '/homework': 'tasks',
+  '/notes': 'notes',
+  '/notebooks': 'notes',
+  '/favorites': 'notes',
+  '/trash': 'notes',
+  '/documents': 'documents',
+  '/assistant': 'ai',
+  '/flashcards': 'flashcards',
 }
 
 export const NAV_ITEMS: NavItem[] = [
@@ -94,7 +111,12 @@ export const NAV_ITEMS: NavItem[] = [
   { to: '/documents', label: 'Documents', short: 'Files', icon: FileText },
   { to: '/assistant', label: 'AI Assistant', short: 'AI', icon: Sparkles },
   { to: '/flashcards', label: 'Flashcards', short: 'Cards', icon: Layers },
-  { to: '/calendar', label: 'Calendar', short: 'Calendar', icon: CalendarDays },
+  {
+    to: '/calendar',
+    label: 'Calendar',
+    short: 'Calendar',
+    icon: CalendarDays,
+  },
   { to: '/favorites', label: 'Favorites', short: 'Favorites', icon: Star },
   { to: '/trash', label: 'Trash', short: 'Trash', icon: Trash2 },
   {
@@ -356,6 +378,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const {
     prefs,
     hydrated,
+    platform,
+    workspacePolicyChanged,
     syncStatus,
     syncError,
     retrySave,
@@ -370,6 +394,77 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   if (pathname === '/admin' || pathname.startsWith('/admin/'))
     return <>{children}</>
 
+  if (platform?.maintenance.blocked || workspacePolicyChanged) {
+    const maintenance = platform?.maintenance
+    const blocked = maintenance?.blocked
+    return (
+      <main className="grid min-h-screen place-items-center bg-background p-6">
+        <section
+          className="w-full max-w-lg space-y-5 rounded-3xl border bg-card p-6 shadow-soft sm:p-10"
+          aria-labelledby="workspace-availability"
+        >
+          <Logo />
+          <div className="rounded-2xl bg-accent p-5">
+            <Construction
+              className="mb-3 size-6 text-primary"
+              aria-hidden="true"
+            />
+            <h1 id="workspace-availability" className="text-2xl font-bold">
+              {blocked
+                ? 'StudySphere is in maintenance'
+                : 'Workspace availability changed'}
+            </h1>
+            <p
+              className="mt-2 whitespace-pre-wrap break-words text-sm"
+              role="status"
+            >
+              {blocked
+                ? maintenance.message
+                : 'Reload to see the current features. Your cloud records are preserved.'}
+            </p>
+            {blocked && maintenance.endsAt && (
+              <p className="mt-2 text-sm">
+                Expected end: {new Date(maintenance.endsAt).toLocaleString()}{' '}
+                (your time)
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={() => window.location.reload()}>
+              {blocked ? 'Check again' : 'Reload workspace'}
+            </Button>
+            {hydrated && syncStatus !== 'Saved to cloud' && (
+              <Button variant="outline" onClick={exportBackup}>
+                Export recovery backup
+              </Button>
+            )}
+            {blocked && (
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  if (
+                    !hydrated ||
+                    syncStatus === 'Saved to cloud' ||
+                    window.confirm(
+                      'Some changes may not be saved. Export a backup before signing out. Continue?',
+                    )
+                  )
+                    void signOut()
+                }}
+              >
+                Sign out
+              </Button>
+            )}
+          </div>
+        </section>
+      </main>
+    )
+  }
+
+  const routeFeature = routeFeatures[pathname.replace(/\/$/, '')]
+  const unavailable = routeFeature && platform?.features[routeFeature] === false
+  const paused = featureIds.filter((id) => platform?.features[id] === false)
+
   return (
     <div className="flex min-h-screen bg-background">
       <TaskReminders />
@@ -378,6 +473,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <MobileHeader onOpenMenu={() => setMenuOpen(true)} />
         <DesktopTopBar />
         <main className="mx-auto w-full max-w-content flex-1 px-4 pt-6 pb-28 sm:px-6 lg:px-8 lg:pt-2 lg:pb-12">
+          {paused.length > 0 && !unavailable && (
+            <p
+              className="mb-4 rounded-xl border bg-accent/60 px-4 py-3 text-sm"
+              role="status"
+            >
+              Temporarily unavailable:{' '}
+              {paused.map((id) => platformFeatures[id].label).join(', ')}.
+            </p>
+          )}
           <div className="mb-5 flex flex-wrap items-center gap-2 rounded-xl border bg-card px-3 py-2 text-xs text-muted-foreground">
             <Cloud className="size-3.5" />
             <span role="status">{syncStatus}</span>
@@ -436,7 +540,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {hydrated ? (
             <>
               {userId && <AnnouncementBanners key={userId} />}
-              {children}
+              {unavailable ? (
+                <section
+                  className="mt-4 space-y-3 rounded-2xl border bg-card p-6"
+                  role="status"
+                >
+                  <h1 className="text-xl font-bold">
+                    {platformFeatures[routeFeature].label} is temporarily
+                    unavailable
+                  </h1>
+                  <p className="text-sm text-muted-foreground">
+                    Your existing study materials are safe. They’ll be available
+                    when this feature returns.
+                  </p>
+                  <Button asChild variant="outline">
+                    <Link to="/">Back to dashboard</Link>
+                  </Button>
+                </section>
+              ) : (
+                children
+              )}
             </>
           ) : (
             <div className="flex h-[60vh] items-center justify-center">

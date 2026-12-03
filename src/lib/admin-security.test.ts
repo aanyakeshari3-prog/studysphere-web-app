@@ -86,7 +86,9 @@ describe('server authorization', () => {
     mocks.query.mockImplementation(async (sql: string) => ({
       rows: sql.includes('SELECT id,role,status')
         ? [{ id: 'operator', role: 'admin', status: 'active' }]
-        : [{ count: 1 }],
+        : sql.includes('admin_rate_limits')
+          ? [{ count: 1 }]
+          : [],
     }))
     expect((await (await admin(request())).json()).role).toBe('admin')
   })
@@ -122,7 +124,9 @@ describe('server authorization', () => {
     mocks.query.mockImplementation(async (sql: string) => ({
       rows: sql.includes('SELECT id,role,status')
         ? [{ id: 'operator', role: 'admin', status: 'active' }]
-        : [{ count: 1 }],
+        : sql.includes('admin_rate_limits')
+          ? [{ count: 1 }]
+          : [],
     }))
     mocks.clientQuery.mockImplementation(async (sql: string) => ({
       rows: sql.includes('SELECT role,status')

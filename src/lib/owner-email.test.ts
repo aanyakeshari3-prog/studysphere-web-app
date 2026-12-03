@@ -122,7 +122,7 @@ describe("normal Student", () => {
     mocks.query.mockImplementation(async (sql: string) => ({
       rows: sql.includes("SELECT id,role,status")
         ? [{ role: "admin", status: "active" }]
-        : [{ count: 1 }],
+        : sql.includes("admin_rate_limits") ? [{ count: 1 }] : [],
     }));
     expect(await roleOf(await admin(adminReq()))).toBe("admin");
     expect(

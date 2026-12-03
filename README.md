@@ -51,3 +51,5 @@ AI errors and usage limits produce visible retry guidance without replacing orig
 ## Validation
 
 Type checking, lint and automated tests cover storage recovery, autosave across remounts, notebook and reminder persistence, note trash/restore, authenticated owner scoping, unauthorized requests, conflict responses, AI failures and source forwarding, search normalization and review scheduling. Live Gateway smoke checks verify real summaries and structured quiz/flashcard responses. Browser checks use isolated mocked account/storage responses; they do not establish that production email delivery or a not-yet-applied database migration works. Complete account-to-account and uploaded-file checks against the deployed preview after automatic migration application.
+
+See [Owner Control Center](docs/phase-three-b-1.md) for feature availability, maintenance scheduling, and recovery.
