@@ -173,5 +173,5 @@ export default protectedHandler(async (req: Request) => {
       { status: 503 },
     )
   }
-})
+}, 'documents')
 export const config = { path: '/api/documents' }

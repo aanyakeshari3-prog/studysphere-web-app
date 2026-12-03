@@ -15,6 +15,7 @@ import {
   submitSupport,
 } from '../lib/engagement'
 import { reply, requestBody } from '../lib/phase-three'
+import { platformRestriction, platformStatus } from '../lib/platform-operations'
 
 const mutation = z.discriminatedUnion('action', [
   z.object({ action: z.literal('support'), data: submitSupport }),
@@ -43,6 +44,8 @@ export default async (req: Request) => {
     const identity = await getUser()
     if (!identity) throw new HttpError(401, 'Please sign in.')
     const actor = await requireActive(identity)
+    const restriction = platformRestriction(await platformStatus(actor))
+    if (restriction) return restriction
     await rateLimit(actor.id)
     return reply({ rows: await banners(actor) })
   } catch (error) {

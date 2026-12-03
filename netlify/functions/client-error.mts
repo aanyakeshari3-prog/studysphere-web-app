@@ -7,13 +7,17 @@ import {
   errorResponse,
 } from '../lib/admin-core'
 import { measure } from '../lib/monitoring'
+import { platformRestriction, platformStatus } from '../lib/platform-operations'
 export default async (req: Request) => {
   try {
     if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed.')
     sameOrigin(req)
     const user = await getUser()
     if (!user) throw new HttpError(401, 'Please sign in.')
-    await requireActive(user)
+    const restriction = platformRestriction(
+      await platformStatus(await requireActive(user)),
+    )
+    if (restriction) return restriction
     await rateLimit(`client-error:${user.id}`, true)
     const raw = await req.text()
     if (raw.length > 200) throw new HttpError(413, 'Request too large.')

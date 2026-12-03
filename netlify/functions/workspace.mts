@@ -2,14 +2,17 @@ import { workspaceEvents } from '../lib/workspace-events'
 import { protectedHandler } from '../lib/protected-handler'
 import { HttpError } from '../lib/admin-core'
 import { workspaceSchema } from '../../src/lib/workspace-validation'
-import { getUser } from '@netlify/identity'
+import {
+  applyWorkspaceProjection,
+  isHidden,
+  workspaceFields,
+} from '../../src/lib/platform-operations'
+import { reply } from '../lib/phase-three'
 import { eq, and, sql } from 'drizzle-orm'
 import { database } from '../../db/index'
 import { workspaces, activityEvents, adminAccounts } from '../../db/schema'
-export default protectedHandler(async (req: Request) => {
-  const user = await getUser()
-  if (!user)
-    return Response.json({ error: 'Please sign in again.' }, { status: 401 })
+export default protectedHandler(async (req, user, platform) => {
+  const projection = platform.workspaceProjection
   try {
     const db = database()
     if (req.method === 'GET') {
@@ -17,8 +20,15 @@ export default protectedHandler(async (req: Request) => {
         .select()
         .from(workspaces)
         .where(eq(workspaces.userId, user.id))
-      return Response.json(row ?? { revision: 0, data: null }, {
-        headers: { 'Cache-Control': 'private, no-store' },
+      return reply({
+        ...(row ?? { revision: 0 }),
+        data: row
+          ? applyWorkspaceProjection(
+              row.data as Record<string, unknown>,
+              projection,
+            )
+          : null,
+        platform,
       })
     }
     if (req.method !== 'PUT') return new Response(null, { status: 405 })
@@ -33,7 +43,17 @@ export default protectedHandler(async (req: Request) => {
         { error: 'Workspace is too large. Export or shorten older notes.' },
         { status: 413 },
       )
-    const { data: input, revision } = JSON.parse(raw)
+    const { data: input, revision, workspaceProjection } = JSON.parse(raw)
+    if (workspaceProjection !== projection)
+      return reply(
+        {
+          error:
+            'Workspace availability changed. Reload to use the current version; your draft is preserved on this device.',
+          code: 'workspace_policy_changed',
+          platform,
+        },
+        409,
+      )
     const parsed = workspaceSchema.safeParse(input)
     if (!Number.isInteger(revision) || revision < 0 || !parsed.success)
       return Response.json(
@@ -43,12 +63,30 @@ export default protectedHandler(async (req: Request) => {
         },
         { status: 400 },
       )
-    const data = parsed.data
+    if (
+      workspaceFields.some(
+        (field) => isHidden(projection, field) && parsed.data[field].length,
+      )
+    )
+      return reply(
+        {
+          error:
+            'These workspace features are temporarily unavailable. Disabled records cannot be changed.',
+          code: 'feature_disabled',
+          platform,
+        },
+        503,
+      )
     const saved = await db.transaction(async (tx) => {
       const [previous] = await tx
         .select()
         .from(workspaces)
         .where(eq(workspaces.userId, user.id))
+      const data = applyWorkspaceProjection(
+        parsed.data,
+        projection,
+        previous?.data as Record<string, unknown> | undefined,
+      )
       if (revision === 0)
         await tx
           .insert(workspaces)
@@ -78,19 +116,17 @@ export default protectedHandler(async (req: Request) => {
         data,
       )
       if (events.length) {
-        await tx
-          .insert(activityEvents)
-          .values(
-            events.map((event) => ({
-              id: crypto.randomUUID(),
-              userId: user.id,
-              type: event.type,
-              feature: event.feature,
-              status: 'success',
-              metadata: { count: event.count },
-              correlationId: `workspace:${user.id}:${saved.revision}`,
-            })),
-          )
+        await tx.insert(activityEvents).values(
+          events.map((event) => ({
+            id: crypto.randomUUID(),
+            userId: user.id,
+            type: event.type,
+            feature: event.feature,
+            status: 'success',
+            metadata: { count: event.count },
+            correlationId: `workspace:${user.id}:${saved.revision}`,
+          })),
+        )
         await tx
           .update(adminAccounts)
           .set({ lastActive: new Date() })

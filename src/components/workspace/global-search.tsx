@@ -30,7 +30,9 @@ function Highlight({ text, query }: { text: string; query: string }) {
   )
 }
 export function GlobalSearch({ compact = false }: { compact?: boolean } = {}) {
-  const { notes, notebooks, cards } = useStore()
+  const { notes, notebooks, cards, platform } = useStore()
+  const documentsAvailable = platform?.features.documents !== false
+  const aiAvailable = platform?.features.ai !== false
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [docs, setDocs] = useState<StudyDocument[]>([])
@@ -54,7 +56,7 @@ export function GlobalSearch({ compact = false }: { compact?: boolean } = {}) {
       meta: 'Notebook',
       to: '/notebooks' as const,
     })),
-    ...docs.map((d) => ({
+    ...(documentsAvailable ? docs : []).map((d) => ({
       id: d.id,
       title: d.name,
       text: d.extractedText,
@@ -71,9 +73,10 @@ export function GlobalSearch({ compact = false }: { compact?: boolean } = {}) {
   ].filter(
     (r) =>
       matchesSearch(`${r.title} ${r.text} ${r.meta}`, query) ||
-      related.some((term) =>
-        matchesSearch(`${r.title} ${r.text} ${r.meta}`, term),
-      ),
+      (aiAvailable &&
+        related.some((term) =>
+          matchesSearch(`${r.title} ${r.text} ${r.meta}`, term),
+        )),
   )
   return (
     <>
@@ -83,13 +86,11 @@ export function GlobalSearch({ compact = false }: { compact?: boolean } = {}) {
         onClick={() => {
           setOpen(true)
           setError('')
+          setDocs([])
+          if (!documentsAvailable) return
           void api<StudyDocument[]>('/api/documents')
             .then(setDocs)
-            .catch(() =>
-              setError(
-                'Documents could not be searched. Reopen search to retry.',
-              ),
-            )
+            .catch((error) => setError(error.message))
         }}
       >
         <Search className="size-4" />
@@ -117,11 +118,16 @@ export function GlobalSearch({ compact = false }: { compact?: boolean } = {}) {
             }}
           />
           {error && <p className="text-sm text-destructive">{error}</p>}
+          {!documentsAvailable && (
+            <p className="text-sm text-muted-foreground">
+              Documents are temporarily excluded from search.
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
               variant="outline"
-              disabled={thinking || !query.trim()}
+              disabled={!aiAvailable || thinking || !query.trim()}
               onClick={async () => {
                 setThinking(true)
                 setError('')

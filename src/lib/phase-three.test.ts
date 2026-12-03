@@ -22,6 +22,9 @@ vi.mock('@netlify/database', () => ({
 
 import ownerOperations from '../../netlify/functions/owner-operations.mts'
 import engagement from '../../netlify/functions/engagement.mts'
+import platformStatus from '../../netlify/functions/platform-status.mts'
+import sessionEvent from '../../netlify/functions/session-event.mts'
+import adminApi from '../../netlify/functions/admin.mts'
 import { reportBuckets, reportSelection } from '../../netlify/lib/admin-reports'
 import { errorIncrease } from '../../netlify/lib/owner-alerts'
 import { environment } from '../../netlify/lib/monitoring'
@@ -81,6 +84,7 @@ describe('Phase 3A authorization and calculations', () => {
           : [],
       }))
       for (const view of [
+        'control-center',
         'alerts',
         'alerts-unread',
         'support',
@@ -88,6 +92,9 @@ describe('Phase 3A authorization and calculations', () => {
       ])
         expect((await ownerRequest(`view=${view}&role=owner`)).status).toBe(403)
       for (const action of [
+        'platform.feature',
+        'platform.maintenance',
+        'platform.restore',
         'rule',
         'alert',
         'evaluate',
@@ -201,6 +208,177 @@ describe.skipIf(!postgresModule)('Phase 3A with migrated PostgreSQL', () => {
       VALUES ($1,'student',now(),now()),($2,'student',now()-interval '1 day',null),($3,'admin',now()-interval '12 days',now())`,
       [owner.id, student.id, admin.id],
     )
+  })
+
+  it('saves versioned platform controls and audits successes, rejected writes, and rollback', async () => {
+    const configuration = async () =>
+      (await (await ownerRequest('view=control-center')).json()).configuration
+    const enable = (version: string, enabled: boolean) =>
+      ownerRequest('', {
+        action: 'platform.feature',
+        version,
+        feature: 'documents',
+        enabled,
+      })
+    expect((await configuration()).version).toBe('initial')
+    expect(
+      (
+        await ownerOperations(
+          request(
+            '/api/owner-operations',
+            {
+              action: 'platform.feature',
+              version: 'initial',
+              feature: 'documents',
+              enabled: false,
+            },
+            'https://unrelated.test',
+          ),
+        )
+      ).status,
+    ).toBe(403)
+    expect((await enable('initial', false)).status).toBe(200)
+    expect((await enable('initial', true)).status).toBe(409)
+    const saved = await configuration()
+    expect(saved.features.documents).toMatchObject({
+      enabled: false,
+      updatedBy: owner.id,
+    })
+    mocks.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (sql.includes("'success'") && sql.includes('INSERT INTO admin_audit'))
+        throw new Error('Audit write failed')
+      return db.query(sql, params)
+    })
+    expect((await enable(saved.version, true)).status).toBe(503)
+    expect(await configuration()).toEqual(saved)
+    mocks.query.mockImplementation((sql: string, params?: unknown[]) =>
+      db.query(sql, params),
+    )
+    expect((await enable(saved.version, true)).status).toBe(200)
+    const { recent } = await (await ownerRequest('view=control-center')).json()
+    expect(recent).toHaveLength(4)
+    expect(
+      recent.filter((event: { result: string }) => event.result === 'success'),
+    ).toHaveLength(2)
+    for (const event of recent)
+      expect(event).toMatchObject({
+        admin_id: owner.id,
+        action: 'platform.feature',
+        metadata: { feature: 'documents' },
+      })
+  })
+
+  it('enforces the UTC maintenance window and keeps the Owner recovery route available', async () => {
+    const start = Date.now() + 300_000
+    const end = start + 900_000
+    const maintenance = {
+      enabled: true,
+      message: 'StudySphere is updating.',
+      startsAt: new Date(start).toISOString(),
+      endsAt: new Date(end).toISOString(),
+    }
+    const mutation = {
+      action: 'platform.maintenance',
+      version: 'initial',
+      maintenance,
+    }
+    expect(
+      (
+        await ownerRequest('', {
+          ...mutation,
+          maintenance: { ...maintenance, startsAt: '2026-12-05T10:00' },
+        })
+      ).status,
+    ).toBe(400)
+    expect(
+      (
+        await ownerRequest('', {
+          ...mutation,
+          maintenance: { ...maintenance, endsAt: maintenance.startsAt },
+        })
+      ).status,
+    ).toBe(400)
+    expect((await ownerRequest('', mutation)).status).toBe(200)
+    expect(
+      (await (await ownerRequest('view=control-center')).json())
+        .maintenanceStatus,
+    ).toBe('scheduled')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+    try {
+      mocks.user.mockResolvedValue(student)
+      const status = await platformStatus(request('/api/platform-status'))
+      expect(status.headers.get('cache-control')).toContain('no-store')
+      await expect(status.json()).resolves.toMatchObject({
+        maintenance: { blocked: true, message: maintenance.message },
+      })
+      expect(
+        (await sessionEvent(request('/api/session-event', {}))).status,
+      ).toBe(503)
+      expect((await engagement(request('/api/engagement'))).status).toBe(503)
+      expect(
+        (await engagement(request('/api/engagement', { action: 'seen' })))
+          .status,
+      ).toBe(503)
+      mocks.user.mockResolvedValue(admin)
+      expect((await adminApi(request('/api/admin?view=me'))).status).toBe(503)
+      expect((await ownerRequest('view=control-center')).status).toBe(403)
+      mocks.user.mockResolvedValue(owner)
+      expect((await adminApi(request('/api/admin?view=me'))).status).toBe(200)
+      expect(
+        (await (await ownerRequest('view=control-center')).json())
+          .maintenanceStatus,
+      ).toBe('active')
+      clock.mockReturnValue(end)
+      mocks.user.mockResolvedValue(student)
+      expect((await engagement(request('/api/engagement'))).status).toBe(200)
+      mocks.user.mockResolvedValue(owner)
+      const { maintenanceStatus, configuration } = await (
+        await ownerRequest('view=control-center')
+      ).json()
+      expect(maintenanceStatus).toBe('ended')
+      expect(
+        (
+          await ownerRequest('', {
+            ...mutation,
+            version: configuration.version,
+            maintenance: { ...maintenance, enabled: false },
+          })
+        ).status,
+      ).toBe(200)
+    } finally {
+      clock.mockRestore()
+    }
+    const { recent } = await (await ownerRequest('view=control-center')).json()
+    expect(
+      recent.filter((event: { result: string }) => event.result === 'success'),
+    ).toHaveLength(2)
+    expect(
+      recent.filter((event: { result: string }) => event.result === 'failure'),
+    ).toHaveLength(2)
+    expect(JSON.stringify(recent)).not.toContain(maintenance.message)
+  })
+
+  it('keeps invalid configuration recoverable without weakening Owner authorization', async () => {
+    await db.query(
+      "INSERT INTO admin_state(key,value) VALUES('platform:operations','{\"unknown\":true}')",
+    )
+    const recovery = { action: 'platform.restore', version: 'invalid' }
+    mocks.user.mockResolvedValue(student)
+    expect((await engagement(request('/api/engagement'))).status).toBe(503)
+    expect((await ownerRequest('', recovery)).status).toBe(403)
+    mocks.user.mockResolvedValue(owner)
+    const broken = await (await ownerRequest('view=control-center')).json()
+    expect(broken).toMatchObject({
+      invalid: true,
+      maintenanceStatus: 'unavailable',
+    })
+    expect((await ownerRequest('', recovery)).status).toBe(200)
+    const restored = await (await ownerRequest('view=control-center')).json()
+    expect(restored).toMatchObject({
+      invalid: false,
+      maintenanceStatus: 'off',
+      recent: [{ action: 'platform.restore', result: 'success' }],
+    })
   })
 
   it('creates episodes with real measurements, deduplicates, resolves, and respects recovery and cooldown', async () => {

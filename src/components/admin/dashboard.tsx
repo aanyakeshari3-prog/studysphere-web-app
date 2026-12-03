@@ -15,6 +15,7 @@ import {
   Select,
 } from './admin-ui'
 import { Overview } from './overview'
+import { ControlCenter, controlCenterSection } from './control-center'
 import {
   OwnerOperations,
   ownerSections,
@@ -62,18 +63,21 @@ import { Toaster } from '@/components/ui/sonner'
 type Section =
   | MonitoringSection
   | OwnerSection
+  | typeof controlCenterSection.id
   | 'overview'
   | 'users'
   | 'events'
   | 'analytics'
   | 'audit'
 const ownerOnly = (section: string | null) =>
+  section === controlCenterSection.id ||
   [...monitoringSections, ...ownerSections].some((item) => item.id === section)
 const sections: { id: Section; label: string; icon: typeof Users }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'users', label: 'User management', icon: Users },
   { id: 'events', label: 'Activity logs', icon: Activity },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+  controlCenterSection,
   ...ownerSections,
   ...monitoringSections
     .filter((s) => !['notifications', 'settings'].includes(s.id))
@@ -113,9 +117,7 @@ export function AdminDashboard({
         typeof window === 'undefined'
           ? null
           : new URLSearchParams(window.location.search).get('section')
-      return ownerOnly(selected)
-        ? (selected as MonitoringSection | OwnerSection)
-        : initialSection
+      return ownerOnly(selected) ? (selected as Section) : initialSection
     }),
     [mobile, setMobile] = useState(false)
   const [range, setRange] = useState('30'),
@@ -279,7 +281,9 @@ export function AdminDashboard({
       window.location.assign('/admin?section=' + next)
       return
     }
-    void routeNavigate({ to: sectionPaths[next as keyof typeof sectionPaths] })
+    void routeNavigate({
+      to: sectionPaths[next as keyof typeof sectionPaths],
+    })
     setSection(next)
     setPage(1)
     setQ('')
@@ -367,6 +371,7 @@ export function AdminDashboard({
     )
   const current = sections.find((s) => s.id === section)!
   const ownerView = ownerSections.find((item) => item.id === section)
+  const controlView = section === controlCenterSection.id
   const canAct = (u: AdminUser) =>
     u.role !== 'owner' &&
     u.id !== me.id &&
@@ -550,7 +555,9 @@ export function AdminDashboard({
                 {current.label}
               </h1>
               <p className="mt-2 text-sm text-muted-foreground">
-                {ownerView?.description ??
+                {(controlView
+                  ? controlCenterSection.description
+                  : ownerView?.description) ??
                   (section === 'overview'
                     ? 'A clear view of your learning community.'
                     : section === 'users'
@@ -575,7 +582,7 @@ export function AdminDashboard({
                   />
                   Refresh
                 </Button>
-                {me.role === 'owner' && !ownerView && (
+                {me.role === 'owner' && !ownerView && !controlView && (
                   <Button
                     size="sm"
                     onClick={() => void sync()}
@@ -587,7 +594,13 @@ export function AdminDashboard({
               </div>
             )}
           </div>
-          {ownerView ? (
+          {controlView ? (
+            me.role === 'owner' ? (
+              <ControlCenter refresh={refresh} />
+            ) : (
+              <p role="alert">Owner access required.</p>
+            )
+          ) : ownerView ? (
             me.role === 'owner' ? (
               <OwnerOperations
                 key={section}

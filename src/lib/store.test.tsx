@@ -3,8 +3,14 @@ import { render, waitFor, act, screen } from '@testing-library/react'
 import { beforeEach, it, expect, vi } from 'vitest'
 const { request } = vi.hoisted(() => ({ request: vi.fn() }))
 vi.mock('./auth', () => ({ useAuth: () => ({ userId: 'student-a' }) }))
-vi.mock('./api', () => ({ api: request, exportJson: vi.fn() }))
+vi.mock('./api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./api')>()),
+  api: request,
+  exportJson: vi.fn(),
+}))
+import { ApiError } from './api'
 import { StoreProvider, useStore } from './store'
+import type { PlatformStatus } from './platform-operations'
 let store: ReturnType<typeof useStore>
 function Probe() {
   const value = useStore()
@@ -171,4 +177,63 @@ it('does not silently overwrite a conflicting cloud version with an older browse
     JSON.parse(localStorage.getItem('studysphere.conflict.student-a')!).data
       .notes[0].title,
   ).toBe('Old draft')
+})
+
+const platform: PlatformStatus = {
+  features: {
+    ai: true,
+    documents: true,
+    notes: true,
+    tasks: true,
+    flashcards: true,
+  },
+  workspaceProjection: '',
+  maintenance: { blocked: false, message: '', endsAt: null },
+}
+
+it('does not erase re-enabled notes when recovering a draft made while notes were hidden', async () => {
+  const note = { id: 'saved-note', title: 'Restored note' }
+  const prefs = { displayName: 'Saved browser name' }
+  localStorage.setItem(
+    'studysphere.draft.student-a',
+    JSON.stringify({
+      revision: 4,
+      workspaceProjection: 'notes,notebooks',
+      data: { notes: [], notebooks: [], prefs },
+    }),
+  )
+  request.mockResolvedValue({ data: { notes: [note] }, revision: 4, platform })
+  render(
+    <StoreProvider>
+      <Probe />
+    </StoreProvider>,
+  )
+  await screen.findByText('Loaded')
+  expect(store.syncError).toContain('conflict')
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  try {
+    act(() => store.recoverDraft())
+    expect(store.notes).toEqual([note])
+    expect(store.prefs.displayName).toBe(prefs.displayName)
+  } finally {
+    confirm.mockRestore()
+  }
+})
+
+it('exposes the server maintenance notice without loading private workspace data', async () => {
+  const maintenance = { blocked: true, message: 'Service window', endsAt: null }
+  request.mockRejectedValue(
+    new ApiError(maintenance.message, 'maintenance', {
+      ...platform,
+      maintenance,
+    }),
+  )
+  render(
+    <StoreProvider>
+      <Probe />
+    </StoreProvider>,
+  )
+  await waitFor(() => expect(store.platform?.maintenance).toEqual(maintenance))
+  expect(store.hydrated).toBe(false)
+  expect(store.notes).toEqual([])
 })

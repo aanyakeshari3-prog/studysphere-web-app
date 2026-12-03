@@ -35,13 +35,25 @@ import {
   updateRule,
 } from '../lib/owner-alerts'
 import { audit, privateHeaders, reply, requestBody } from '../lib/phase-three'
+import {
+  changePlatform,
+  controlCenter,
+  isPlatformChange,
+} from '../lib/platform-operations'
 
 const actions = z.discriminatedUnion('action', [
   z.object({ action: z.literal('rule'), data: ruleChange }),
-  z.object({ action: z.literal('alert'), id: z.uuid(), change: alertAction }),
+  z.object({
+    action: z.literal('alert'),
+    id: z.uuid(),
+    change: alertAction,
+  }),
   z.object({ action: z.literal('evaluate') }),
   z.object({ action: z.literal('support'), data: supportUpdate }),
-  z.object({ action: z.literal('save-announcement'), data: announcementEdit }),
+  z.object({
+    action: z.literal('save-announcement'),
+    data: announcementEdit,
+  }),
   z.object({
     action: z.literal('archive-announcement'),
     data: announcementArchive,
@@ -72,6 +84,8 @@ async function handler(req: Request) {
       const page = pageNumber(p)
       const status = p.get('status') ?? 'all'
       switch (p.get('view')) {
+        case 'control-center':
+          return reply(await controlCenter())
         case 'alerts-unread':
           return reply({ unread: await unreadAlerts() })
         case 'alerts': {
@@ -94,7 +108,12 @@ async function handler(req: Request) {
     if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed.')
     sameOrigin(req)
     await rateLimit(actor.id, true)
-    const parsed = actions.safeParse(await requestBody(req))
+    const input = await requestBody(req)
+    if (isPlatformChange(input)) {
+      await changePlatform(actor.id, input)
+      return reply({ ok: true })
+    }
+    const parsed = actions.safeParse(input)
     if (!parsed.success)
       throw new HttpError(400, 'Check the required fields and allowed values.')
     const action = parsed.data

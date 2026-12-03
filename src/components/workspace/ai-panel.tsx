@@ -20,7 +20,8 @@ export function AiPanel({
   onInsert?: (text: string) => void
   defaultAction?: string
 }) {
-  const { cards, setCards, logActivity } = useStore()
+  const { cards, setCards, logActivity, platform } = useStore()
+  const flashcardsAvailable = platform?.features.flashcards !== false
   const [action, setAction] = useState(defaultAction)
   const [question, setQuestion] = useState('')
   const [result, setResult] = useState('')
@@ -32,6 +33,12 @@ export function AiPanel({
     [],
   )
   const [saved, setSaved] = useState(false)
+  if (platform?.features.ai === false)
+    return (
+      <p role="status" className="rounded-xl border bg-card p-3 text-sm">
+        AI Assistant is temporarily unavailable.
+      </p>
+    )
   async function run(requestedAction = action) {
     setBusy(true)
     setError('')
@@ -44,7 +51,11 @@ export function AiPanel({
       const response = await api<{ text: string }>('/api/study-ai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: requestedAction, content, question }),
+        body: JSON.stringify({
+          action: requestedAction,
+          content,
+          question,
+        }),
       })
       if (requestedAction === 'Quiz') {
         const data = JSON.parse(response.text)
@@ -120,13 +131,16 @@ export function AiPanel({
             'Revision Plan',
             'Ask',
             'Hint',
-          ].map((a) => (
-            <option key={a}>{a}</option>
-          ))}
+          ]
+            .filter((option) => flashcardsAvailable || option !== 'Flashcards')
+            .map((a) => (
+              <option key={a}>{a}</option>
+            ))}
         </select>
         <Button
           disabled={
             busy ||
+            (!flashcardsAvailable && action === 'Flashcards') ||
             (!content.trim() &&
               action !== 'Ask' &&
               action !== 'Hint' &&
@@ -206,7 +220,7 @@ export function AiPanel({
           </div>
         </>
       )}
-      {generated.length > 0 && (
+      {flashcardsAvailable && generated.length > 0 && (
         <div className="mt-4 space-y-3">
           {generated.map((c, i) => (
             <div key={i} className="rounded-lg bg-card p-3 text-sm">

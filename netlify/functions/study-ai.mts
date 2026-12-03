@@ -3,7 +3,8 @@ import { protectedHandler } from '../lib/protected-handler'
 import { recordEvent } from '../lib/admin-core'
 import { getUser } from '@netlify/identity'
 import OpenAI from 'openai'
-export default protectedHandler(async (req: Request) => {
+import { platformRestriction } from '../lib/platform-operations'
+export default protectedHandler(async (req, _actor, status) => {
   const user = await getUser()
   if (!user) return Response.json({ error: 'Please sign in.' }, { status: 401 })
   if (req.method !== 'POST') return new Response(null, { status: 405 })
@@ -16,6 +17,10 @@ export default protectedHandler(async (req: Request) => {
   let feature = 'request'
   try {
     const { action, content, question } = await req.json()
+    if (action === 'Flashcards') {
+      const restriction = platformRestriction(status, 'flashcards')
+      if (restriction) return restriction
+    }
     const actions: Record<string, string> = {
       Summarize: 'Summarize the source accurately.',
       Explain: 'Explain step by step in simple educational language.',
@@ -141,5 +146,5 @@ export default protectedHandler(async (req: Request) => {
       { status: limited ? 429 : 503 },
     )
   }
-})
+}, 'ai')
 export const config = { path: '/api/study-ai' }
