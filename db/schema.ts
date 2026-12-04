@@ -7,7 +7,9 @@ import {
   timestamp,
   index,
   primaryKey,
+  check,
 } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
 export const workspaces = pgTable('workspaces', {
   userId: text('user_id').primaryKey(),
   revision: integer('revision').notNull().default(0),
@@ -171,6 +173,8 @@ export const supportRequests = pgTable(
     priority: text('priority').notNull().default('normal'),
     status: text('status').notNull().default('new'),
     internalNote: text('internal_note').notNull().default(''),
+    ownerReadThrough: integer('owner_read_through'),
+    studentReadThrough: integer('student_read_through').notNull().default(0),
     revision: integer('revision').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true })
       .notNull()
@@ -182,6 +186,28 @@ export const supportRequests = pgTable(
   (table) => [
     index('support_requests_updated_idx').on(table.updatedAt, table.id),
     index('support_requests_user_idx').on(table.userId),
+  ],
+)
+
+export const supportMessages = pgTable(
+  'support_messages',
+  {
+    id: integer('id').primaryKey().generatedAlwaysAsIdentity(),
+    requestId: text('request_id')
+      .notNull()
+      .references(() => supportRequests.id, { onDelete: 'cascade' }),
+    sender: text('sender').notNull(),
+    message: text('message').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index('support_messages_thread_idx').on(table.requestId, table.id),
+    check(
+      'support_messages_sender_check',
+      sql`${table.sender} IN ('owner', 'student')`,
+    ),
   ],
 )
 

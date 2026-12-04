@@ -1,8 +1,17 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Megaphone, MessageSquare, X } from 'lucide-react'
 import { api } from '@/lib/api'
-import { ownerPostOptions } from '@/lib/phase-three-api'
-import { supportCategories, type Banner } from '@/lib/phase-three'
+import {
+  engagementEndpoint as endpoint,
+  ownerPostOptions,
+} from '@/lib/phase-three-api'
+import {
+  supportCategories,
+  type Banner,
+  type ListResult,
+  type SupportSummary,
+} from '@/lib/phase-three'
+import { SupportConversation } from '@/components/support-conversation'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -13,8 +22,15 @@ import {
 } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
+import { Skeleton } from '@/components/ui/skeleton'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 
-const endpoint = '/api/engagement'
 const post = (data: object) =>
   api<{ ok: boolean }>(endpoint, ownerPostOptions(data))
 
@@ -23,6 +39,7 @@ export function FeedbackForm() {
   const [title, setTitle] = useState('')
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(false)
+  const [revision, refresh] = useState(0)
   const [notice, setNotice] = useState<{ error: boolean; text: string } | null>(
     null,
   )
@@ -32,6 +49,7 @@ export function FeedbackForm() {
     setNotice(null)
     try {
       await post({ action: 'support', data: { category, title, message } })
+      refresh((value) => value + 1)
       setTitle('')
       setMessage('')
       setNotice({
@@ -110,8 +128,150 @@ export function FeedbackForm() {
             {pending ? 'Sending…' : 'Send to support'}
           </Button>
         </form>
+        <SupportRequests revision={revision} />
       </CardContent>
     </Card>
+  )
+}
+
+function SupportRequests({ revision }: { revision: number }) {
+  const [page, setPage] = useState(1)
+  const [refresh, setRefresh] = useState(0)
+  const [selected, select] = useState<SupportSummary | null>(null)
+  const [result, setResult] = useState<{
+    key: string
+    data?: ListResult<SupportSummary>
+    error?: string
+  } | null>(null)
+  const key = `${revision}:${refresh}:${page}`
+  const current = result?.key === key ? result : null
+  const reload = () => setRefresh((value) => value + 1)
+  useEffect(() => {
+    const abort = new AbortController()
+    void api<ListResult<SupportSummary>>(
+      `${endpoint}?view=support&page=${page}`,
+      { signal: abort.signal },
+    )
+      .then((data) => {
+        if (!abort.signal.aborted) setResult({ key, data })
+      })
+      .catch((error: Error) => {
+        if (!abort.signal.aborted) setResult({ key, error: error.message })
+      })
+    return () => abort.abort()
+  }, [key, page])
+
+  return (
+    <section
+      className="mt-5 space-y-3 border-t pt-4"
+      aria-label="Your support requests"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold">Your support requests</h3>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          disabled={!current}
+          onClick={reload}
+        >
+          Refresh requests
+        </Button>
+      </div>
+      {!current && (
+        <Skeleton aria-label="Loading support requests" className="h-12" />
+      )}
+      {current?.error && (
+        <p role="alert" className="text-sm text-destructive">
+          {current.error}
+        </p>
+      )}
+      {current?.data &&
+        (current.data.rows.length ? (
+          <ul className="divide-y rounded-lg border px-3">
+            {current.data.rows.map((row) => (
+              <li
+                key={row.id}
+                className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm"
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold break-words">{row.title}</p>
+                  <p className="text-xs text-muted-foreground capitalize">
+                    {row.status.replaceAll('-', ' ')} ·{' '}
+                    <time dateTime={row.updated_at}>
+                      {new Date(row.updated_at).toLocaleDateString()}
+                    </time>
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {row.unread && (
+                    <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-semibold text-primary">
+                      Unread reply
+                    </span>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-label={`Open ${row.title}`}
+                    onClick={() => select(row)}
+                  >
+                    Open conversation
+                  </Button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            No support requests on this page.
+          </p>
+        ))}
+      {(page > 1 || current?.data?.more) && (
+        <div className="flex items-center justify-end gap-2 text-sm">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={page === 1}
+            onClick={() => setPage(page - 1)}
+          >
+            Previous
+          </Button>
+          <span>Page {page}</span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={!current?.data?.more}
+            onClick={() => setPage(page + 1)}
+          >
+            Next
+          </Button>
+        </div>
+      )}
+      {selected && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) {
+              select(null)
+              reload()
+            }
+          }}
+        >
+          <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
+            <DialogHeader>
+              <DialogTitle>{selected.title}</DialogTitle>
+              <DialogDescription>
+                Messages between you and the StudySphere Owner.
+              </DialogDescription>
+            </DialogHeader>
+            <SupportConversation id={selected.id} />
+          </DialogContent>
+        </Dialog>
+      )}
+    </section>
   )
 }
 

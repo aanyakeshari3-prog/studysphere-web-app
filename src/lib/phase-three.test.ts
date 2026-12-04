@@ -88,6 +88,7 @@ describe('Phase 3A authorization and calculations', () => {
         'alerts',
         'alerts-unread',
         'support',
+        'support-thread',
         'announcements',
       ])
         expect((await ownerRequest(`view=${view}&role=owner`)).status).toBe(403)
@@ -99,6 +100,8 @@ describe('Phase 3A authorization and calculations', () => {
         'alert',
         'evaluate',
         'support',
+        'support-reply',
+        'support-read',
         'save-announcement',
         'archive-announcement',
         'report',
@@ -202,7 +205,7 @@ describe.skipIf(!postgresModule)('Phase 3A with migrated PostgreSQL', () => {
     )
     mocks.connect.mockResolvedValue({ query: mocks.query, release: vi.fn() })
     await db.exec(`TRUNCATE admin_accounts, admin_state, admin_audit, admin_rate_limits, monitor_events, monitor_issues,
-      activity_events, announcements, announcement_receipts, support_requests`)
+      activity_events, announcements, announcement_receipts, support_requests, support_messages`)
     await db.query(
       `INSERT INTO admin_accounts(id,role,registered_at,last_active)
       VALUES ($1,'student',now(),now()),($2,'student',now()-interval '1 day',null),($3,'admin',now()-interval '12 days',now())`,
@@ -511,6 +514,138 @@ describe.skipIf(!postgresModule)('Phase 3A with migrated PostgreSQL', () => {
         metadata: { status: 'in-progress', priority: 'high', category: 'bug' },
       },
     ])
+  })
+
+  it('scopes support conversations, tracks each side’s read cursor, and deletes replies with the request', async () => {
+    const studentRequest = (query: string, payload?: object, source = origin) =>
+      engagement(request(`/api/engagement?${query}`, payload, source))
+    const submit = {
+      action: 'support',
+      data: {
+        title: 'Support thread',
+        message: 'My original report',
+        category: 'bug',
+      },
+    }
+    mocks.user.mockResolvedValue(student)
+    expect((await studentRequest('', submit)).status).toBe(201)
+    const studentList = async () =>
+      (await (await studentRequest('view=support')).json()).rows
+    const [summary] = await studentList()
+    expect(summary).toMatchObject({ unread: false })
+    expect(summary).not.toHaveProperty('user_id')
+    const id = summary.id as string
+    const thread = `view=support-thread&id=${id}`
+    const reply = (message: string) => ({
+      action: 'support-reply',
+      data: { id, message, sender: 'owner' },
+    })
+    const read = (through: number) => ({
+      action: 'support-read',
+      data: { id, through },
+    })
+
+    mocks.user.mockResolvedValue(admin)
+    expect(await studentList()).toEqual([])
+    expect((await studentRequest(thread)).status).toBe(404)
+    expect((await studentRequest('', reply('Can I access this?'))).status).toBe(
+      404,
+    )
+    expect((await studentRequest('', read(0))).status).toBe(404)
+
+    mocks.user.mockResolvedValue(owner)
+    const ownerList = async () =>
+      (await (await ownerRequest('view=support')).json()).rows
+    const [ownerRow] = await ownerList()
+    expect(ownerRow.unread).toBe(true)
+    expect((await ownerRequest('', read(0))).status).toBe(200)
+    expect((await ownerList())[0].unread).toBe(false)
+    expect(
+      (
+        await ownerRequest('', {
+          action: 'support',
+          data: {
+            id,
+            revision: 0,
+            category: 'bug',
+            priority: 'normal',
+            status: 'in-progress',
+            internalNote: 'Private note',
+          },
+        })
+      ).status,
+    ).toBe(200)
+    expect((await ownerRequest('', reply('First Owner reply'))).status).toBe(
+      201,
+    )
+
+    mocks.user.mockResolvedValue(student)
+    expect((await studentList())[0].unread).toBe(true)
+    const firstThread = await (await studentRequest(thread)).json()
+    expect(firstThread.request).toMatchObject({
+      message: 'My original report',
+      created_at: expect.any(String),
+    })
+    expect(firstThread.rows).toMatchObject([
+      {
+        sender: 'owner',
+        message: 'First Owner reply',
+        created_at: expect.any(String),
+      },
+    ])
+    expect(JSON.stringify(firstThread)).not.toMatch(
+      /internal_note|Private note|user_id/,
+    )
+    const first = firstThread.rows[0].id
+    expect(
+      (await studentRequest('', read(first), 'https://unrelated.test')).status,
+    ).toBe(403)
+
+    mocks.user.mockResolvedValue(owner)
+    expect((await ownerRequest('', reply('Newer Owner reply'))).status).toBe(
+      201,
+    )
+    mocks.user.mockResolvedValue(student)
+    expect((await studentRequest('', read(first))).status).toBe(200)
+    expect((await studentList())[0].unread).toBe(true)
+    const latest = (await (await studentRequest(thread)).json()).rows[0].id
+    expect((await studentRequest('', read(latest))).status).toBe(200)
+    expect((await studentRequest('', read(first))).status).toBe(200)
+    expect((await studentList())[0].unread).toBe(false)
+    expect(
+      (
+        await (await studentRequest(`${thread}&before=${latest}`)).json()
+      ).rows.map((row: { id: number }) => row.id),
+    ).toEqual([first])
+    expect((await studentRequest('', reply('Student follow-up'))).status).toBe(
+      201,
+    )
+    expect((await studentList())[0].unread).toBe(false)
+
+    mocks.user.mockResolvedValue(owner)
+    expect((await ownerList())[0].unread).toBe(true)
+    expect((await (await ownerRequest(thread)).json()).rows[0]).toMatchObject({
+      sender: 'student',
+      message: 'Student follow-up',
+    })
+    const audit = await db.query(
+      "SELECT action,metadata FROM admin_audit WHERE target_id=$1 AND action IN ('support.submit','support.reply') ORDER BY created_at",
+      [id],
+    )
+    expect(audit.rows).toEqual([
+      { action: 'support.submit', metadata: {} },
+      { action: 'support.reply', metadata: { sender: 'owner' } },
+      { action: 'support.reply', metadata: { sender: 'owner' } },
+      { action: 'support.reply', metadata: { sender: 'student' } },
+    ])
+    await db.query('DELETE FROM support_requests WHERE id=$1', [id])
+    expect(
+      (
+        await db.query('SELECT id FROM support_messages WHERE request_id=$1', [
+          id,
+        ])
+      ).rows,
+    ).toEqual([])
   })
 
   it('publishes scheduled, targeted announcements, scopes receipts, and excludes expired or archived notices', async () => {

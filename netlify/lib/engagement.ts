@@ -18,6 +18,10 @@ export const submitSupport = z.object({
   message,
   category: z.enum(supportCategories),
 })
+export const supportReply = z.object({ id, message })
+const cursor = z.number().int().min(0).max(2147483647)
+export const supportRead = z.object({ id, through: cursor })
+type SupportViewer = { id: string; side: 'owner' | 'student' }
 export const supportUpdate = z.object({
   id,
   revision,
@@ -58,10 +62,86 @@ export async function addSupport(
       429,
       'You have submitted five requests in the last hour. Please try again later.',
     )
-  await db.query(
-    'INSERT INTO support_requests(id,user_id,title,message,category) VALUES($1,$2,$3,$4,$5)',
-    [crypto.randomUUID(), user, data.title, data.message, data.category],
+  await transaction(async (client) => {
+    const requestId = crypto.randomUUID()
+    await client.query(
+      'INSERT INTO support_requests(id,user_id,title,message,category) VALUES($1,$2,$3,$4,$5)',
+      [requestId, user, data.title, data.message, data.category],
+    )
+    await audit(client, user, 'support.submit', requestId)
+  })
+}
+
+const studentUnread = `EXISTS (SELECT 1 FROM support_messages m
+  WHERE m.request_id=r.id AND m.sender='owner' AND m.id>r.student_read_through)`
+const ownerUnread = `(r.owner_read_through IS NULL OR EXISTS (SELECT 1 FROM support_messages m
+  WHERE m.request_id=r.id AND m.sender='student' AND m.id>r.owner_read_through))`
+
+export async function studentSupportList(user: string, page: number) {
+  const { rows } = await pool().query(
+    `SELECT id,title,status,updated_at,${studentUnread} AS unread
+    FROM support_requests r WHERE user_id=$1
+    ORDER BY updated_at DESC,id LIMIT $2 OFFSET $3`,
+    [user, listSize + 1, (page - 1) * listSize],
   )
+  return listResult(rows)
+}
+
+export async function supportThread(viewer: SupportViewer, p: URLSearchParams) {
+  const threadId = id.safeParse(p.get('id'))
+  const before = cursor.safeParse(Number(p.get('before') ?? 0))
+  if (!threadId.success || !before.success)
+    throw new HttpError(400, 'Invalid conversation or page.')
+  const db = pool()
+  const { rows } = await db.query(
+    `SELECT id,title,message,created_at FROM support_requests
+    WHERE id=$1 AND ($2='owner' OR user_id=$3)`,
+    [threadId.data, viewer.side, viewer.id],
+  )
+  if (!rows.length) throw new HttpError(404, 'Support request not found.')
+  const messages = await db.query(
+    `SELECT id,sender,message,created_at FROM support_messages
+    WHERE request_id=$1 AND ($2::int=0 OR id<$2) ORDER BY id DESC LIMIT $3`,
+    [threadId.data, before.data, listSize + 1],
+  )
+  return { request: rows[0], ...listResult(messages.rows) }
+}
+
+export async function addSupportReply(
+  viewer: SupportViewer,
+  data: z.infer<typeof supportReply>,
+) {
+  await transaction(async (client) => {
+    const { rows } = await client.query(
+      `UPDATE support_requests SET updated_at=clock_timestamp()
+      WHERE id=$1 AND ($2='owner' OR user_id=$3) RETURNING id`,
+      [data.id, viewer.side, viewer.id],
+    )
+    if (!rows.length) throw new HttpError(404, 'Support request not found.')
+    await client.query(
+      'INSERT INTO support_messages(request_id,sender,message,created_at) VALUES($1,$2,$3,clock_timestamp())',
+      [data.id, viewer.side, data.message],
+    )
+    await audit(client, viewer.id, 'support.reply', data.id, {
+      sender: viewer.side,
+    })
+  })
+}
+
+export async function markSupportRead(
+  viewer: SupportViewer,
+  data: z.infer<typeof supportRead>,
+) {
+  const field =
+    viewer.side === 'owner' ? 'owner_read_through' : 'student_read_through'
+  const { rows } = await pool().query(
+    `UPDATE support_requests SET ${field}=greatest(${field},$4::int)
+    WHERE id=$1 AND ($2='owner' OR user_id=$3) AND ($4=0 OR EXISTS (
+      SELECT 1 FROM support_messages WHERE request_id=$1 AND id=$4
+    )) RETURNING id`,
+    [data.id, viewer.side, viewer.id, data.through],
+  )
+  if (!rows.length) throw new HttpError(404, 'Support request not found.')
 }
 
 export async function supportList(p: URLSearchParams, page: number) {
@@ -89,8 +169,8 @@ export async function supportList(p: URLSearchParams, page: number) {
     priority: `CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,updated_at DESC`,
   }[sort]
   const result = await pool().query(
-    `SELECT id,title,message,category,priority,status,internal_note,revision,created_at,updated_at
-    FROM support_requests WHERE ($1='all' OR status=$1) AND ($2='all' OR category=$2) AND ($3='all' OR priority=$3)
+    `SELECT id,title,message,category,priority,status,internal_note,revision,created_at,updated_at,${ownerUnread} AS unread
+    FROM support_requests r WHERE ($1='all' OR status=$1) AND ($2='all' OR category=$2) AND ($3='all' OR priority=$3)
     AND ($4='' OR strpos(lower(title),lower($4))>0 OR strpos(lower(message),lower($4))>0)
     ORDER BY ${order},id LIMIT $5 OFFSET $6`,
     [status, category, priority, q, listSize + 1, (page - 1) * listSize],
