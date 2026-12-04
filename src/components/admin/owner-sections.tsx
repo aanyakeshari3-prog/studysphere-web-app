@@ -8,6 +8,7 @@ import {
   MessagesSquare,
 } from 'lucide-react'
 import { toast } from 'sonner'
+import { SupportConversation } from '@/components/support-conversation'
 import { api } from '@/lib/api'
 import { ownerEndpoint, ownerPost } from '@/lib/phase-three-api'
 import {
@@ -589,11 +590,9 @@ function SupportEditor({
       description={`Submitted ${date(row.created_at)} · Updated ${date(row.updated_at)}`}
       close={close}
     >
-      <p className="max-h-56 overflow-y-auto rounded-xl bg-muted/50 p-3 text-sm break-words whitespace-pre-wrap">
-        {row.message}
-      </p>
+      <SupportConversation id={row.id} owner />
       <form
-        className="grid gap-4"
+        className="grid gap-4 border-t pt-4"
         onSubmit={(event) => {
           event.preventDefault()
           void save(
@@ -612,6 +611,7 @@ function SupportEditor({
           )
         }}
       >
+        <h3 className="text-sm font-semibold">Owner-only triage</h3>
         <div className="flex flex-wrap gap-2">
           <Select
             label="Category"
@@ -641,8 +641,8 @@ function SupportEditor({
             onChange={(event) => setInternalNote(event.target.value)}
           />
           <span className="text-xs text-muted-foreground">
-            Owner only. Don’t add passwords or private student work. Replies
-            aren’t available.
+            Not visible to the student. Don’t add passwords or private student
+            work.
           </span>
         </label>
         {error && (
@@ -742,6 +742,11 @@ function Support({ refresh }: { refresh: number }) {
                     <Badge value={row.status} />
                     <Badge value={row.priority} />
                     <Badge value={row.category} />
+                    {row.unread && (
+                      <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-semibold text-primary">
+                        Unread
+                      </span>
+                    )}
                   </p>
                   <p className="text-xs text-muted-foreground">
                     Submitted {date(row.created_at)} · Updated{' '}
@@ -767,7 +772,10 @@ function Support({ refresh }: { refresh: number }) {
       {selected && (
         <SupportEditor
           row={selected}
-          close={() => select(null)}
+          close={() => {
+            select(null)
+            list.reload()
+          }}
           saved={() => {
             select(null)
             list.reload()

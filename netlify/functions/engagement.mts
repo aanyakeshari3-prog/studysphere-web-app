@@ -3,6 +3,7 @@ import { getUser } from '@netlify/identity'
 import {
   errorResponse,
   HttpError,
+  pageNumber,
   rateLimit,
   requireActive,
   sameOrigin,
@@ -10,15 +11,23 @@ import {
 import { protectedHandler } from '../lib/protected-handler'
 import {
   addSupport,
+  addSupportReply,
   banners,
+  markSupportRead,
   recordBanner,
+  studentSupportList,
   submitSupport,
+  supportRead,
+  supportReply,
+  supportThread,
 } from '../lib/engagement'
 import { reply, requestBody } from '../lib/phase-three'
 import { platformRestriction, platformStatus } from '../lib/platform-operations'
 
 const mutation = z.discriminatedUnion('action', [
   z.object({ action: z.literal('support'), data: submitSupport }),
+  z.object({ action: z.literal('support-reply'), data: supportReply }),
+  z.object({ action: z.literal('support-read'), data: supportRead }),
   z.object({ action: z.enum(['seen', 'dismiss']), id: z.uuid() }),
 ])
 
@@ -34,6 +43,15 @@ const write = protectedHandler(async (req, actor) => {
     await addSupport(actor.id, data.data)
     return reply({ ok: true }, 201)
   }
+  const viewer = { id: actor.id, side: 'student' } as const
+  if (data.action === 'support-reply') {
+    await addSupportReply(viewer, data.data)
+    return reply({ ok: true }, 201)
+  }
+  if (data.action === 'support-read') {
+    await markSupportRead(viewer, data.data)
+    return reply({ ok: true })
+  }
   await recordBanner(actor, data.id, data.action === 'dismiss')
   return reply({ ok: true })
 })
@@ -47,6 +65,11 @@ export default async (req: Request) => {
     const restriction = platformRestriction(await platformStatus(actor))
     if (restriction) return restriction
     await rateLimit(actor.id)
+    const p = new URL(req.url).searchParams
+    if (p.get('view') === 'support')
+      return reply(await studentSupportList(actor.id, pageNumber(p)))
+    if (p.get('view') === 'support-thread')
+      return reply(await supportThread({ id: actor.id, side: 'student' }, p))
     return reply({ rows: await banners(actor) })
   } catch (error) {
     return errorResponse(error)

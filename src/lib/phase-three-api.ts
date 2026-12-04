@@ -1,6 +1,7 @@
 import { api } from './api'
 
 export const ownerEndpoint = '/api/owner-operations'
+export const engagementEndpoint = '/api/engagement'
 export function ownerPostOptions(data: object): RequestInit {
   return {
     method: 'POST',

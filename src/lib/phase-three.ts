@@ -66,17 +66,30 @@ export const supportStatuses = [
   'closed',
 ] as const
 export const supportPriorities = ['low', 'normal', 'high', 'urgent'] as const
-export type SupportRequest = {
+export type SupportSummary = {
   id: string
   title: string
+  status: (typeof supportStatuses)[number]
+  updated_at: string
+  unread: boolean
+}
+export type SupportRequest = SupportSummary & {
   message: string
   category: (typeof supportCategories)[number]
-  status: (typeof supportStatuses)[number]
   priority: (typeof supportPriorities)[number]
   internal_note: string
   revision: number
   created_at: string
-  updated_at: string
+}
+export type SupportThreadData = {
+  request: Pick<SupportRequest, 'id' | 'title' | 'message' | 'created_at'>
+  rows: {
+    id: number
+    sender: 'owner' | 'student'
+    message: string
+    created_at: string
+  }[]
+  more: boolean
 }
 export const audiences = ['all', 'new', 'active', 'groups'] as const
 export const audienceGroups = ['student', 'admin', 'owner'] as const

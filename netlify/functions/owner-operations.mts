@@ -15,12 +15,17 @@ import {
   reportSelection,
 } from '../lib/admin-reports'
 import {
+  addSupportReply,
   announcementArchive,
   announcementEdit,
   announcementList,
   archiveAnnouncement,
+  markSupportRead,
   saveAnnouncement,
   supportList,
+  supportRead,
+  supportReply,
+  supportThread,
   supportUpdate,
   updateSupport,
 } from '../lib/engagement'
@@ -50,6 +55,8 @@ const actions = z.discriminatedUnion('action', [
   }),
   z.object({ action: z.literal('evaluate') }),
   z.object({ action: z.literal('support'), data: supportUpdate }),
+  z.object({ action: z.literal('support-reply'), data: supportReply }),
+  z.object({ action: z.literal('support-read'), data: supportRead }),
   z.object({
     action: z.literal('save-announcement'),
     data: announcementEdit,
@@ -78,6 +85,7 @@ async function handler(req: Request) {
     const actor = await requireActive(identity)
     if (actor.role !== 'owner')
       throw new HttpError(403, 'Owner access required.')
+    const viewer = { id: actor.id, side: 'owner' } as const
     const p = new URL(req.url).searchParams
     if (req.method === 'GET') {
       await rateLimit(actor.id)
@@ -95,6 +103,8 @@ async function handler(req: Request) {
         }
         case 'support':
           return reply(await supportList(p, page))
+        case 'support-thread':
+          return reply(await supportThread(viewer, p))
         case 'announcements': {
           const filter = announcementStatuses.safeParse(status)
           if (!filter.success)
@@ -128,6 +138,12 @@ async function handler(req: Request) {
         return reply({ evaluated: await evaluateOwnerAlerts(actor.id) })
       case 'support':
         await updateSupport(actor.id, action.data)
+        break
+      case 'support-reply':
+        await addSupportReply(viewer, action.data)
+        return reply({ ok: true }, 201)
+      case 'support-read':
+        await markSupportRead(viewer, action.data)
         break
       case 'save-announcement':
         return reply({ id: await saveAnnouncement(actor.id, action.data) })

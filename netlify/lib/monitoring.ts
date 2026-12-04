@@ -49,7 +49,7 @@ export async function issue(
     ],
   )
 }
-export async function measure(m: Measurement) {
+export async function measure(m: Measurement, { strict = false } = {}) {
   // Never pass exception messages or arbitrary client metadata to this function.
   try {
     await pool().query(
@@ -83,7 +83,8 @@ export async function measure(m: Measurement) {
         `${m.feature}: operation failed (${m.code || m.httpStatus || 'unavailable'}).`,
         m.httpStatus,
       )
-  } catch {
+  } catch (error) {
+    if (strict) throw error
     // Telemetry must never change the outcome of the student's operation.
   }
 }
