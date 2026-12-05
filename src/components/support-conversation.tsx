@@ -109,8 +109,8 @@ export function SupportConversation({
   ]
 
   return (
-    <section aria-label="Support conversation" className="grid gap-3 text-sm">
-      <div className="flex items-center justify-between gap-3">
+    <section aria-label="Support conversation" className="grid grid-cols-1 gap-3 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
         <h3 className="font-semibold">Conversation</h3>
         <Button
           type="button"
@@ -167,7 +167,7 @@ export function SupportConversation({
                       {new Date(message.created_at).toLocaleString()}
                     </time>
                   </div>
-                  <p className="mt-2 whitespace-pre-wrap break-words">
+                  <p className="mt-2 whitespace-pre-wrap wrap-anywhere">
                     {message.message}
                   </p>
                 </div>

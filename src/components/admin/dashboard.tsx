@@ -444,7 +444,7 @@ export function AdminDashboard({
         </div>
       )}
       <div className="owner-admin-main min-w-0 flex-1">
-        <header className="flex h-20 items-center gap-3 border-b bg-card px-5 sm:px-8">
+        <header className="flex min-h-20 flex-wrap items-center gap-3 border-b bg-card px-5 py-3 sm:flex-nowrap sm:px-8">
           <Button
             className="lg:hidden"
             variant="ghost"
@@ -462,7 +462,7 @@ export function AdminDashboard({
             <ChevronRight className="size-3" />
             <span className="text-foreground">{current.label}</span>
           </nav>
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex w-full min-w-0 items-center justify-end gap-2 sm:w-auto">
             <Badge value={me.role} />
             <Button
               variant="ghost"
@@ -520,12 +520,12 @@ export function AdminDashboard({
             <div className="relative">
               <Button
                 variant="outline"
-                className="max-w-40 truncate rounded-full"
+                className="max-w-36 rounded-full sm:max-w-40"
                 aria-label="Profile menu"
                 aria-expanded={profile}
                 onClick={() => setProfile(!profile)}
               >
-                {me.name}
+                <span className="truncate">{me.name}</span>
               </Button>
               {profile && (
                 <div className="absolute right-0 z-20 w-64 rounded-xl border bg-card p-4 shadow-lg">

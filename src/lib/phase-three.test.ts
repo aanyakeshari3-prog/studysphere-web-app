@@ -26,6 +26,7 @@ import platformStatus from '../../netlify/functions/platform-status.mts'
 import sessionEvent from '../../netlify/functions/session-event.mts'
 import adminApi from '../../netlify/functions/admin.mts'
 import { reportBuckets, reportSelection } from '../../netlify/lib/admin-reports'
+import { reportPdf } from '../../netlify/lib/report-pdf'
 import { errorIncrease } from '../../netlify/lib/owner-alerts'
 import { environment } from '../../netlify/lib/monitoring'
 
@@ -62,6 +63,7 @@ describe('Phase 3A authorization and calculations', () => {
   it('rejects anonymous sessions before reading features or exporting', async () => {
     expect((await ownerRequest('view=alerts')).status).toBe(401)
     expect((await ownerRequest('range=7', { action: 'csv' })).status).toBe(401)
+    expect((await ownerRequest('range=7', { action: 'pdf' })).status).toBe(401)
     expect((await engagement(request('/api/engagement'))).status).toBe(401)
     expect(
       mocks.query.mock.calls.every(([sql]) =>
@@ -106,9 +108,45 @@ describe('Phase 3A authorization and calculations', () => {
         'archive-announcement',
         'report',
         'csv',
+        'pdf',
         'print',
       ])
         expect((await ownerRequest('', { action })).status).toBe(403)
+    }
+  })
+
+  it('creates a readable PDF even when no measurements are available', async () => {
+    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
+    const pdf = getDocument({
+      data: new TextEncoder().encode(
+        reportPdf(
+          {
+            rows: [],
+            group: 'week',
+            retainedSince: '2026-09-01T00:00:00Z',
+          },
+          new Date('2026-12-05T12:00:00Z'),
+        ),
+      ),
+      useSystemFonts: true,
+    })
+    try {
+      const doc = await pdf.promise
+      const pages = await Promise.all(
+        Array.from({ length: doc.numPages }, async (_, index) => {
+          const page = await doc.getPage(index + 1)
+          const { items } = await page.getTextContent()
+          return items
+            .flatMap((item) => ('str' in item ? [item.str] : []))
+            .join(' ')
+        }),
+      )
+      expect(pages.join(' ')).toContain('Generated: 2026-12-05 12:00 UTC')
+      expect(pages.join(' ')).toContain('Selected range: Unavailable')
+      expect(pages.join(' ')).toContain('No feature actions recorded')
+      expect(pages.join(' ')).toContain('N/A')
+    } finally {
+      await pdf.destroy()
     }
   })
 
@@ -719,7 +757,7 @@ describe.skipIf(!postgresModule)('Phase 3A with migrated PostgreSQL', () => {
     ).toMatchObject([{ id: live.id }])
   })
 
-  it('calculates distinct user and telemetry metrics, exports CSV and authorizes print', async () => {
+  it('calculates distinct user and telemetry metrics, exports CSV and PDF, and authorizes print', async () => {
     await db.query(
       `INSERT INTO activity_events(id,user_id,type,feature,status,created_at) VALUES
       ('prior',$1,'note.created','notes','success',date_trunc('day',now())-interval '1 hour'),
@@ -759,6 +797,27 @@ describe.skipIf(!postgresModule)('Phase 3A with migrated PostgreSQL', () => {
     expect(csv.headers.get('content-type')).toContain('text/csv')
     expect(csv.headers.get('cache-control')).toContain('no-store')
     expect(await csv.text()).toContain('"8500000000"')
+    const pdf = await ownerRequest('range=1&group=day', { action: 'pdf' })
+    expect(pdf.status).toBe(200)
+    expect(pdf.headers.get('content-type')).toBe('application/pdf')
+    expect(pdf.headers.get('cache-control')).toContain('no-store')
+    expect(pdf.headers.get('content-disposition')).toBe(
+      'attachment; filename="studysphere-report.pdf"',
+    )
+    const body = await pdf.text()
+    expect(body).toMatch(/^%PDF-/)
+    for (const text of [
+      'Period comparison',
+      'Estimated AI cost',
+      '8,500,000,000',
+      '$0.003',
+      'Feature usage',
+      'notes',
+      'Error and performance trends: previous period',
+    ])
+      expect(body).toContain(text)
+    expect(body).not.toContain(student.id)
+    expect(body).not.toContain(owner.id)
     expect(
       (await ownerRequest('range=1&group=day', { action: 'print' })).status,
     ).toBe(200)
@@ -768,6 +827,7 @@ describe.skipIf(!postgresModule)('Phase 3A with migrated PostgreSQL', () => {
     expect(audit.rows).toEqual([
       { action: 'report.csv' },
       { action: 'report.generate' },
+      { action: 'report.pdf' },
       { action: 'report.print' },
     ])
   })

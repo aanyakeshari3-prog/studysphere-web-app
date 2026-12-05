@@ -192,7 +192,7 @@ function DetailedTable({
         </caption>
         <thead className="bg-muted/50">
           <tr>
-            <th scope="col" className="p-2">
+            <th scope="col" className="sticky left-0 bg-muted p-2 print:static">
               From
             </th>
             <th scope="col" className="p-2">
@@ -213,7 +213,10 @@ function DetailedTable({
         <tbody>
           {rows.map((row) => (
             <tr key={row.start} className="border-t tabular-nums">
-              <th scope="row" className="p-2 font-medium">
+              <th
+                scope="row"
+                className="sticky left-0 whitespace-nowrap bg-card p-2 font-medium print:static"
+              >
                 {shortDate(row.start)}
               </th>
               <td className="p-2">{shortDate(row.end)}</td>
@@ -253,7 +256,7 @@ export function Reports() {
   const [error, setError] = useState('')
   const [series, setSeries] = useState('current')
   const params = `?${new URLSearchParams(fields)}`
-  async function run(action: 'report' | 'csv' | 'print') {
+  async function run(action: 'report' | 'csv' | 'pdf' | 'print') {
     setWorking(action)
     setError('')
     try {
@@ -278,7 +281,8 @@ export function Reports() {
       } else if (action === 'print' && result) {
         await ownerPost({ action }, result.exportParams)
         window.print()
-      } else if (action === 'csv' && result) {
+      } else if ((action === 'csv' || action === 'pdf') && result) {
+        const fileType = action.toUpperCase()
         const response = await fetch(`${ownerEndpoint}${result.exportParams}`, {
           credentials: 'same-origin',
           ...ownerPostOptions({ action }),
@@ -286,15 +290,15 @@ export function Reports() {
         if (!response.ok)
           throw new Error(
             (await response.json().catch(() => ({}))).error ||
-              'CSV export is unavailable.',
+              `${fileType} export is unavailable.`,
           )
         const url = URL.createObjectURL(await response.blob())
         const link = document.createElement('a')
         link.href = url
-        link.download = 'studysphere-report.csv'
+        link.download = `studysphere-report.${action}`
         link.click()
         setTimeout(() => URL.revokeObjectURL(url), 2000)
-        toast.success('CSV downloaded')
+        toast.success(`${fileType} downloaded`)
       }
     } catch (error) {
       setError((error as Error).message)
@@ -397,6 +401,14 @@ export function Reports() {
                 size="sm"
                 variant="outline"
                 disabled={!!working}
+                onClick={() => void run('pdf')}
+              >
+                <Download /> {working === 'pdf' ? 'Preparing…' : 'Download PDF'}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!!working}
                 onClick={() => void run('print')}
               >
                 <Printer /> Print / Save as PDF
@@ -404,7 +416,7 @@ export function Reports() {
               <span className="text-xs text-muted-foreground">
                 {result.params !== params
                   ? 'Filters changed. Generate a new report to apply them.'
-                  : 'CSV uses fresh data for this selection; PDF prints the report shown.'}
+                  : 'Downloads use fresh data for this range. Printing uses the report shown.'}
               </span>
             </div>
           )}
@@ -456,7 +468,10 @@ export function Reports() {
                 options={featureNames}
               />
             </Panel>
-            <Panel title="Data table">
+            <Panel
+              title="Data table"
+              description="Scroll to see all metrics. The start date stays visible."
+            >
               <DetailedTable
                 rows={rows.filter((row) => row.series === series)}
                 featureNames={featureNames}
