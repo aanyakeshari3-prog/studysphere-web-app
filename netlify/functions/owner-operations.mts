@@ -7,6 +7,7 @@ import {
   pool,
   rateLimit,
   requireActive,
+  requirePermission,
   sameOrigin,
 } from '../lib/admin-core'
 import {
@@ -31,6 +32,8 @@ import {
   updateSupport,
 } from '../lib/engagement'
 import { observe } from '../lib/monitoring'
+import { platformRestriction, platformStatus } from '../lib/platform-operations'
+import type { Client } from '../lib/phase-three'
 import {
   alertAction,
   alertList,
@@ -79,16 +82,39 @@ const announcementStatuses = z.enum([
   'archived',
 ])
 
+function requireOperation(role: string, operation: unknown) {
+  if (role === 'owner') return
+  if (
+    ['support', 'support-thread', 'support-reply', 'support-read'].includes(
+      String(operation),
+    )
+  )
+    requirePermission({ role }, 'feedback')
+  else if (
+    ['announcements', 'save-announcement', 'archive-announcement'].includes(
+      String(operation),
+    )
+  )
+    requirePermission({ role }, 'announcements')
+  else throw new HttpError(403, 'Owner access required.')
+}
+
 async function handler(req: Request) {
+  let lock: Client | undefined
   try {
     const identity = await getUser()
     if (!identity) throw new HttpError(401, 'Please sign in.')
-    const actor = await requireActive(identity)
-    if (actor.role !== 'owner')
-      throw new HttpError(403, 'Owner access required.')
+    let actor = await requireActive(identity)
+    if (!['owner', 'admin', 'support'].includes(actor.role))
+      throw new HttpError(403, 'Administrator access required.')
     const viewer = { id: actor.id, side: 'owner' } as const
     const p = new URL(req.url).searchParams
     if (req.method === 'GET') {
+      requireOperation(actor.role, p.get('view'))
+      if (actor.role !== 'owner') {
+        const restriction = platformRestriction(await platformStatus(actor))
+        if (restriction) return restriction
+      }
       await rateLimit(actor.id)
       const page = pageNumber(p)
       const status = p.get('status') ?? 'all'
@@ -120,7 +146,15 @@ async function handler(req: Request) {
     sameOrigin(req)
     await rateLimit(actor.id, true)
     const input = await requestBody(req)
+    requireOperation(
+      actor.role,
+      typeof input === 'object' && input && 'action' in input
+        ? input.action
+        : undefined,
+    )
     if (isPlatformChange(input)) {
+      if (actor.role !== 'owner')
+        throw new HttpError(403, 'Owner access required.')
       await changePlatform(actor.id, input)
       return reply({ ok: true })
     }
@@ -128,6 +162,16 @@ async function handler(req: Request) {
     if (!parsed.success)
       throw new HttpError(400, 'Check the required fields and allowed values.')
     const action = parsed.data
+    if (actor.role !== 'owner') {
+      lock = await pool().connect()
+      await lock.query(
+        "SELECT pg_advisory_lock(hashtext('studysphere-admin-mutations'))",
+      )
+      actor = await requireActive(identity)
+      requireOperation(actor.role, action.action)
+      const restriction = platformRestriction(await platformStatus(actor, lock))
+      if (restriction) return restriction
+    }
     switch (action.action) {
       case 'rule':
         await updateRule(actor.id, action.data)
@@ -188,6 +232,17 @@ async function handler(req: Request) {
     return reply({ ok: true })
   } catch (error) {
     return errorResponse(error)
+  } finally {
+    if (lock) {
+      try {
+        await lock.query(
+          "SELECT pg_advisory_unlock(hashtext('studysphere-admin-mutations'))",
+        )
+        lock.release()
+      } catch {
+        lock.release(true)
+      }
+    }
   }
 }
 

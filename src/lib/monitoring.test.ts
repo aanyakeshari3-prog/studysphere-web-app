@@ -43,7 +43,7 @@ beforeEach(() => {
         : [],
   }))
 })
-it('rejects anonymous callers and non-owner administrators', async () => {
+it('rejects anonymous callers and keeps monitoring settings Owner-only', async () => {
   mocks.user.mockResolvedValue(null)
   expect((await monitoring(req())).status).toBe(401)
   expect(mocks.query).not.toHaveBeenCalled()
@@ -51,7 +51,7 @@ it('rejects anonymous callers and non-owner administrators', async () => {
   mocks.query.mockResolvedValue({
     rows: [{ role: 'admin', status: 'active' }],
   })
-  expect((await monitoring(req())).status).toBe(403)
+  expect((await monitoring(req('view=settings'))).status).toBe(403)
 })
 it('binds report filters and never queries document content in storage reports', async () => {
   const res = await monitoring(req('view=storage&q=%27secret&user=student'))

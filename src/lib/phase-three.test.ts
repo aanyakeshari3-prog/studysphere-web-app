@@ -14,8 +14,21 @@ const mocks = vi.hoisted(() => ({
   user: vi.fn(),
   query: vi.fn(),
   connect: vi.fn(),
+  deleteUser: vi.fn(),
+  deleteBlob: vi.fn(),
 }))
-vi.mock('@netlify/identity', () => ({ getUser: mocks.user, admin: {} }))
+vi.mock('@netlify/identity', () => ({
+  getUser: mocks.user,
+  admin: { deleteUser: mocks.deleteUser },
+}))
+vi.mock('@netlify/blobs', () => ({
+  getStore: () => ({
+    async *list() {
+      yield { blobs: [{ key: 'fixture-student/fixture-document' }] }
+    },
+    delete: mocks.deleteBlob,
+  }),
+}))
 vi.mock('@netlify/database', () => ({
   getDatabase: () => ({ pool: { query: mocks.query, connect: mocks.connect } }),
 }))
@@ -25,6 +38,19 @@ import engagement from '../../netlify/functions/engagement.mts'
 import platformStatus from '../../netlify/functions/platform-status.mts'
 import sessionEvent from '../../netlify/functions/session-event.mts'
 import adminApi from '../../netlify/functions/admin.mts'
+import adminPolicy from '../../netlify/functions/admin-policy.mts'
+import privacy from '../../netlify/functions/privacy.mts'
+import retention from '../../netlify/functions/admin-retention.mts'
+import {
+  checkWorkspaceRate,
+  reserveAiRequest,
+} from '../../netlify/lib/resource-controls'
+import {
+  defaultGovernance,
+  defaultResources,
+  matchesUploadType,
+  usageWindow,
+} from './resource-policy'
 import { reportBuckets, reportSelection } from '../../netlify/lib/admin-reports'
 import { reportPdf } from '../../netlify/lib/report-pdf'
 import { errorIncrease } from '../../netlify/lib/owner-alerts'
@@ -72,7 +98,28 @@ describe('Phase 3A authorization and calculations', () => {
     ).toBe(true)
   })
 
-  it('rejects students and delegated admins for all Owner reads and writes', async () => {
+  it('uses UTC calendar windows and validates allowed upload signatures', () => {
+    const now = new Date('2026-12-31T23:59:59Z')
+    expect(usageWindow('day', now)).toEqual({
+      bucket: '2026-12-31',
+      end: '2027-01-01T00:00:00.000Z',
+    })
+    expect(usageWindow('month', now)).toEqual({
+      bucket: '2026-12-01',
+      end: '2027-01-01T00:00:00.000Z',
+    })
+    const text = new TextEncoder().encode('Study notes\n')
+    expect(matchesUploadType('txt', text)).toBe(true)
+    expect(matchesUploadType('pdf', text)).toBe(false)
+    expect(
+      matchesUploadType(
+        'png',
+        new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+      ),
+    ).toBe(true)
+  })
+
+  it('keeps platform controls, alerts and report exports Owner-only', async () => {
     for (const identity of [student, admin]) {
       mocks.user.mockResolvedValue(identity)
       mocks.query.mockImplementation(async (sql: string) => ({
@@ -83,15 +130,18 @@ describe('Phase 3A authorization and calculations', () => {
                 status: 'active',
               },
             ]
-          : [],
+          : sql.includes('INSERT INTO admin_rate_limits')
+            ? [{ count: 1 }]
+            : [],
       }))
+      mocks.connect.mockResolvedValue({ query: mocks.query, release: vi.fn() })
       for (const view of [
         'control-center',
         'alerts',
         'alerts-unread',
-        'support',
-        'support-thread',
-        'announcements',
+        ...(identity === student
+          ? ['support', 'support-thread', 'announcements']
+          : []),
       ])
         expect((await ownerRequest(`view=${view}&role=owner`)).status).toBe(403)
       for (const action of [
@@ -101,11 +151,15 @@ describe('Phase 3A authorization and calculations', () => {
         'rule',
         'alert',
         'evaluate',
-        'support',
-        'support-reply',
-        'support-read',
-        'save-announcement',
-        'archive-announcement',
+        ...(identity === student
+          ? [
+              'support',
+              'support-reply',
+              'support-read',
+              'save-announcement',
+              'archive-announcement',
+            ]
+          : []),
         'report',
         'csv',
         'pdf',
@@ -243,12 +297,283 @@ describe.skipIf(!postgresModule)('Phase 3A with migrated PostgreSQL', () => {
     )
     mocks.connect.mockResolvedValue({ query: mocks.query, release: vi.fn() })
     await db.exec(`TRUNCATE admin_accounts, admin_state, admin_audit, admin_rate_limits, monitor_events, monitor_issues,
-      activity_events, announcements, announcement_receipts, support_requests, support_messages`)
+      activity_events, announcements, announcement_receipts, support_requests, support_messages, privacy_requests, documents, workspaces`)
     await db.query(
       `INSERT INTO admin_accounts(id,role,registered_at,last_active)
       VALUES ($1,'student',now(),now()),($2,'student',now()-interval '1 day',null),($3,'admin',now()-interval '12 days',now())`,
       [owner.id, student.id, admin.id],
     )
+  })
+
+  it('enforces delegated permissions and protects the designated Owner', async () => {
+    const action = (id: string, role: string) =>
+      adminApi(
+        request('/api/admin', { action: 'role', id, role, confirmation: id }),
+      )
+    const view = (section: string) =>
+      adminApi(request(`/api/admin?view=${section}`))
+    expect((await action(owner.id, 'student')).status).toBe(403)
+    expect((await action(student.id, 'owner')).status).toBe(400)
+    expect((await action(student.id, 'support')).status).toBe(200)
+    mocks.user.mockResolvedValue(student)
+    expect((await ownerRequest('view=support')).status).toBe(200)
+    expect((await ownerRequest('view=announcements')).status).toBe(403)
+    expect((await view('audit')).status).toBe(403)
+    expect((await view('analytics')).status).toBe(403)
+    expect((await action(student.id, 'admin')).status).toBe(403)
+    expect(
+      (await adminPolicy(request('/api/admin-policy?view=governance'))).status,
+    ).toBe(403)
+    mocks.user.mockResolvedValue(owner)
+    expect((await action(student.id, 'analyst')).status).toBe(200)
+    mocks.user.mockResolvedValue(student)
+    expect((await view('analytics')).status).toBe(200)
+    expect((await view('events')).status).toBe(403)
+    expect((await view('users')).status).toBe(403)
+    expect((await ownerRequest('view=support')).status).toBe(403)
+    expect(
+      (await adminPolicy(request('/api/admin-policy?view=limits'))).status,
+    ).toBe(200)
+    expect(
+      (
+        await adminPolicy(
+          request(`/api/admin-policy?view=limits&user=${admin.id}`),
+        )
+      ).status,
+    ).toBe(403)
+    mocks.user.mockResolvedValue(admin)
+    expect((await ownerRequest('view=announcements')).status).toBe(200)
+    expect((await view('audit')).status).toBe(200)
+    expect((await action(student.id, 'admin')).status).toBe(403)
+    expect(
+      (
+        await adminPolicy(
+          request('/api/admin-policy', {
+            action: 'limits',
+            value: defaultResources,
+            version: null,
+            confirmation: 'CONFIRM',
+          }),
+        )
+      ).status,
+    ).toBe(403)
+    mocks.user.mockResolvedValue(owner)
+    const found = await (
+      await view('audit&q=account.role&status=success')
+    ).json()
+    expect(found.rows).toHaveLength(2)
+    expect(found.rows[0]).toMatchObject({
+      admin_id: owner.id,
+      target_id: student.id,
+      action: 'account.role',
+    })
+  })
+
+  it('counts admitted requests, rolls back rejected AI reservations, and rejects stale quota edits', async () => {
+    const save = (value: typeof defaultResources, version: string | null) =>
+      adminPolicy(
+        request('/api/admin-policy', {
+          action: 'limits',
+          value,
+          version,
+          confirmation: 'CONFIRM',
+        }),
+      )
+    const limits = {
+      ...defaultResources,
+      aiGlobal: 2,
+      aiPerUser: 1,
+      apiPerMinute: 1,
+    }
+    expect((await save(limits, null)).status).toBe(200)
+    expect((await save(defaultResources, null)).status).toBe(409)
+    await reserveAiRequest(student.id)
+    await expect(reserveAiRequest(student.id)).rejects.toMatchObject({
+      status: 429,
+    })
+    await reserveAiRequest(admin.id)
+    await expect(reserveAiRequest(owner.id)).rejects.toMatchObject({
+      status: 429,
+    })
+    await db.query(
+      'INSERT INTO documents(id,user_id,name,type,size) VALUES($1,$2,$3,$4,20)',
+      ['fixture-document', student.id, 'private.txt', 'text/plain'],
+    )
+    await checkWorkspaceRate(student.id)
+    await expect(checkWorkspaceRate(student.id)).rejects.toMatchObject({
+      status: 429,
+    })
+    const usage = await (
+      await adminPolicy(request(`/api/admin-policy?user=${student.id}`))
+    ).json()
+    expect(usage).toMatchObject({
+      value: limits,
+      usage: { ai: 2, userAi: 1, storage: 20, userStorage: 20, userApi: 1 },
+    })
+    expect(JSON.stringify(usage)).not.toContain('private.txt')
+    expect(
+      (await save({ ...limits, aiPeriod: 'month' }, usage.updatedAt)).status,
+    ).toBe(200)
+    const month = await (
+      await adminPolicy(request(`/api/admin-policy?user=${owner.id}`))
+    ).json()
+    expect(month.usage).toMatchObject({ ai: 2, userAi: 0, storage: 20 })
+  })
+
+  it('keeps exports self-only and requires approved and confirmed deletion', async () => {
+    const privacyRequest = (input?: object) =>
+      privacy(request('/api/privacy', input))
+    const review = (id: string, decision: string) =>
+      adminPolicy(
+        request('/api/admin-policy', {
+          action: 'review',
+          id,
+          decision,
+          confirmation: 'CONFIRM',
+        }),
+      )
+    const deletion = (id: string, confirmation: string) =>
+      adminApi(
+        request('/api/admin', {
+          action: 'delete',
+          id: student.id,
+          confirmation,
+          privacyRequestId: id,
+        }),
+      )
+    await db.query('INSERT INTO workspaces(user_id,data) VALUES($1,$2)', [
+      student.id,
+      JSON.stringify({ notes: ['student private note'] }),
+    ])
+    mocks.user.mockResolvedValue(student)
+    const { id: exportId } = await (
+      await privacyRequest({ action: 'export' })
+    ).json()
+    expect((await privacyRequest({ action: 'export' })).status).toBe(409)
+    expect(
+      (await privacyRequest({ action: 'download', id: exportId })).status,
+    ).toBe(404)
+    expect((await privacyRequest({ action: 'deletion' })).status).toBe(400)
+    const { id: deletionId } = await (
+      await privacyRequest({
+        action: 'deletion',
+        confirmation: 'REQUEST DELETION',
+      })
+    ).json()
+    mocks.user.mockResolvedValue(owner)
+    expect(
+      (
+        await privacyRequest({
+          action: 'deletion',
+          confirmation: 'REQUEST DELETION',
+        })
+      ).status,
+    ).toBe(403)
+    expect((await deletion(deletionId, student.id)).status).toBe(409)
+    const adminQueue = await (
+      await adminPolicy(request('/api/admin-policy?view=governance'))
+    ).json()
+    expect(adminQueue.rows).toHaveLength(2)
+    expect(JSON.stringify(adminQueue)).not.toContain('student private note')
+    expect((await review(exportId, 'approved')).status).toBe(200)
+    expect((await review(deletionId, 'approved')).status).toBe(200)
+    expect((await deletion(deletionId, 'wrong')).status).toBe(400)
+    expect(
+      (await privacyRequest({ action: 'download', id: exportId })).status,
+    ).toBe(404)
+    mocks.user.mockResolvedValue(student)
+    expect(
+      await (await privacyRequest({ action: 'download', id: exportId })).json(),
+    ).toMatchObject({ workspace: { notes: ['student private note'] } })
+    expect(
+      (await privacyRequest({ action: 'cancel', id: deletionId })).status,
+    ).toBe(200)
+    mocks.user.mockResolvedValue(owner)
+    expect((await deletion(deletionId, student.id)).status).toBe(409)
+    expect((await db.query('SELECT user_id FROM workspaces')).rows).toEqual([
+      { user_id: student.id },
+    ])
+    const auditRows = (
+      await db.query('SELECT action FROM admin_audit')
+    ).rows.map((row) => row.action)
+    expect(auditRows).toEqual(
+      expect.arrayContaining([
+        'privacy.export.requested',
+        'privacy.export.approved',
+        'privacy.export.generated',
+        'privacy.deletion.cancelled',
+        'request.delete',
+      ]),
+    )
+    expect(mocks.deleteUser).not.toHaveBeenCalled()
+    mocks.user.mockResolvedValue(student)
+    const { id: approvedId } = await (
+      await privacyRequest({
+        action: 'deletion',
+        confirmation: 'REQUEST DELETION',
+      })
+    ).json()
+    mocks.user.mockResolvedValue(owner)
+    expect((await review(approvedId, 'approved')).status).toBe(200)
+    mocks.deleteUser.mockRejectedValueOnce(new Error('Identity unavailable'))
+    expect((await deletion(approvedId, student.id)).status).toBe(503)
+    expect(
+      (
+        await db.query('SELECT status FROM admin_accounts WHERE id=$1', [
+          student.id,
+        ])
+      ).rows,
+    ).toEqual([{ status: 'deleting' }])
+    expect((await deletion(approvedId, student.id)).status).toBe(200)
+    expect(mocks.deleteUser).toHaveBeenCalledWith(student.id)
+    expect(mocks.deleteBlob).toHaveBeenCalledWith(
+      'fixture-student/fixture-document',
+    )
+    expect(
+      (
+        await db.query('SELECT status FROM privacy_requests WHERE id=$1', [
+          approvedId,
+        ])
+      ).rows,
+    ).toEqual([{ status: 'completed' }])
+    expect((await db.query('SELECT user_id FROM workspaces')).rows).toEqual([])
+  })
+
+  it('expires ordinary records but keeps protected security evidence and private data', async () => {
+    const save = (days: number) =>
+      adminPolicy(
+        request('/api/admin-policy', {
+          action: 'retention',
+          value: {
+            ...defaultGovernance,
+            activityDays: days,
+            privacyVersion: '2026-12',
+          },
+          version: null,
+          confirmation: 'CONFIRM',
+        }),
+      )
+    expect((await save(30)).status).toBe(400)
+    expect((await save(120)).status).toBe(200)
+    await db.exec(`INSERT INTO activity_events(id,type,feature,status,created_at) VALUES
+      ('normal','visited','notes','success',now()-interval '130 days'),
+      ('recent','visited','notes','success',now()-interval '100 days'),
+      ('security','login.failed','authentication','failure',now()-interval '130 days');
+      INSERT INTO admin_audit(id,admin_id,action,result,created_at) VALUES
+      ('audit-normal','actor','admin.login','success',now()-interval '400 days'),
+      ('audit-critical','actor','privacy.deletion.completed','success',now()-interval '400 days');
+      INSERT INTO workspaces(user_id,data) VALUES('student','{}')`)
+    expect((await retention()).status).toBe(204)
+    expect(
+      (await db.query('SELECT id FROM activity_events ORDER BY id')).rows,
+    ).toEqual([{ id: 'recent' }, { id: 'security' }])
+    expect(
+      (await db.query("SELECT id FROM admin_audit WHERE id LIKE 'audit-%'"))
+        .rows,
+    ).toEqual([{ id: 'audit-critical' }])
+    expect(
+      (await db.query('SELECT count(*)::int AS count FROM workspaces')).rows,
+    ).toEqual([{ count: 1 }])
   })
 
   it('saves versioned platform controls and audits successes, rejected writes, and rollback', async () => {

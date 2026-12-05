@@ -1,8 +1,11 @@
 import { HttpError, pool } from './admin-core'
 
 export type Client = Awaited<ReturnType<ReturnType<typeof pool>['connect']>>
-export async function transaction<T>(run: (client: Client) => Promise<T>) {
-  const client = await pool().connect()
+export async function transaction<T>(
+  run: (client: Client) => Promise<T>,
+  existing?: Client,
+) {
+  const client = existing ?? (await pool().connect())
   try {
     await client.query('BEGIN')
     const result = await run(client)
@@ -12,7 +15,7 @@ export async function transaction<T>(run: (client: Client) => Promise<T>) {
     await client.query('ROLLBACK')
     throw error
   } finally {
-    client.release()
+    if (!existing) client.release()
   }
 }
 

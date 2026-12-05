@@ -8,6 +8,7 @@ import {
   index,
   primaryKey,
   check,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core'
 import { sql } from 'drizzle-orm'
 export const workspaces = pgTable('workspaces', {
@@ -16,16 +17,20 @@ export const workspaces = pgTable('workspaces', {
   data: jsonb('data').notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 })
-export const documents = pgTable('documents', {
-  id: text('id').primaryKey(),
-  userId: text('user_id').notNull(),
-  name: text('name').notNull(),
-  type: text('type').notNull(),
-  size: integer('size').notNull(),
-  notebookId: text('notebook_id').notNull().default(''),
-  extractedText: text('extracted_text').notNull().default(''),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-})
+export const documents = pgTable(
+  'documents',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    name: text('name').notNull(),
+    type: text('type').notNull(),
+    size: integer('size').notNull(),
+    notebookId: text('notebook_id').notNull().default(''),
+    extractedText: text('extracted_text').notNull().default(''),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('documents_user_id_idx').on(table.userId)],
+)
 
 // Identity remains the authentication source. These rows index the same Identity IDs.
 export const adminAccounts = pgTable(
@@ -96,6 +101,37 @@ export const adminState = pgTable('admin_state', {
   key: text('key').primaryKey(),
   value: jsonb('value').notNull(),
 })
+
+export const privacyRequests = pgTable(
+  'privacy_requests',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    kind: text('kind').notNull(),
+    status: text('status').notNull().default('pending'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    check(
+      'privacy_request_kind_check',
+      sql`${table.kind} IN ('export', 'deletion')`,
+    ),
+    check(
+      'privacy_request_status_check',
+      sql`${table.status} IN ('pending', 'approved', 'rejected', 'completed', 'cancelled')`,
+    ),
+    uniqueIndex('privacy_request_open_idx')
+      .on(table.userId, table.kind)
+      .where(sql`${table.status} IN ('pending', 'approved')`),
+    index('privacy_request_user_time_idx').on(table.userId, table.createdAt),
+    index('privacy_request_time_idx').on(table.createdAt),
+  ],
+)
 
 // Operational metadata only. No prompts, document names, URLs, stacks or credentials.
 export const monitorEvents = pgTable(

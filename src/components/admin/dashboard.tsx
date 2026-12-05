@@ -17,6 +17,17 @@ import {
 import { Overview } from './overview'
 import { ControlCenter, controlCenterSection } from './control-center'
 import {
+  PolicySectionView,
+  policySections,
+  type PolicySection,
+} from './policy-sections'
+import {
+  adminViewPermission,
+  assignableRoles,
+  hasPermission,
+  roleLabels,
+} from '@/lib/admin-permissions'
+import {
   OwnerOperations,
   ownerSections,
   type OwnerSection,
@@ -63,6 +74,7 @@ import { Toaster } from '@/components/ui/sonner'
 type Section =
   | MonitoringSection
   | OwnerSection
+  | PolicySection
   | typeof controlCenterSection.id
   | 'overview'
   | 'users'
@@ -71,19 +83,32 @@ type Section =
   | 'audit'
 const ownerOnly = (section: string | null) =>
   section === controlCenterSection.id ||
-  [...monitoringSections, ...ownerSections].some((item) => item.id === section)
+  [...monitoringSections, ...ownerSections, ...policySections].some(
+    (item) => item.id === section,
+  )
+function canView(section: Section, role: string) {
+  if (role === 'owner') return true
+  const permission = adminViewPermission(section)
+  if (permission) return hasPermission(role, permission)
+  if (section === 'support') return hasPermission(role, 'feedback')
+  if (section === 'announcements') return hasPermission(role, 'announcements')
+  if (['ai', 'storage', 'resources'].includes(section))
+    return hasPermission(role, 'usageReports')
+  return false
+}
 const sections: { id: Section; label: string; icon: typeof Users }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'users', label: 'User management', icon: Users },
   { id: 'events', label: 'Activity logs', icon: Activity },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
   controlCenterSection,
+  ...policySections,
   ...ownerSections,
   ...monitoringSections
     .filter((s) => !['notifications', 'settings'].includes(s.id))
     .map((s) => ({ ...s, icon: Activity })),
   { id: 'notifications', label: 'Notifications', icon: Bell },
-  { id: 'audit', label: 'Audit logs', icon: ShieldCheck },
+  { id: 'audit', label: 'Extended Audit Logs', icon: ShieldCheck },
   { id: 'settings', label: 'Admin settings', icon: ShieldCheck },
 ]
 const sectionPaths = {
@@ -161,6 +186,12 @@ export function AdminDashboard({
     void api<typeof me>('/api/admin?view=me', { signal: abort.signal })
       .then((m) => {
         setMe(m)
+        if (
+          m?.role === 'support' &&
+          window.location.pathname === '/admin' &&
+          !window.location.search
+        )
+          setSection('support')
         void api('/api/admin', {
           method: 'POST',
           body: JSON.stringify({ action: 'visit' }),
@@ -312,6 +343,12 @@ export function AdminDashboard({
           id: action.user.id,
           confirmation,
           role: action.role,
+          privacyRequestId:
+            action.action === 'delete'
+              ? new URLSearchParams(window.location.search).get(
+                  'privacyRequest',
+                ) || undefined
+              : undefined,
         }),
       })
       toast.success('Account updated.')
@@ -371,11 +408,13 @@ export function AdminDashboard({
     )
   const current = sections.find((s) => s.id === section)!
   const ownerView = ownerSections.find((item) => item.id === section)
+  const policyView = policySections.find((item) => item.id === section)
   const controlView = section === controlCenterSection.id
   const canAct = (u: AdminUser) =>
     u.role !== 'owner' &&
     u.id !== me.id &&
-    (me.role === 'owner' || u.role === 'student')
+    (me.role === 'owner' ||
+      (hasPermission(me.role, 'accounts') && u.role === 'student'))
   const nav = (
     <>
       <a href="/" className="mb-8 block px-3">
@@ -386,7 +425,7 @@ export function AdminDashboard({
       </p>
       <nav aria-label="Administration" className="space-y-1">
         {sections
-          .filter((s) => me.role === 'owner' || !ownerOnly(s.id))
+          .filter((s) => canView(s.id, me.role))
           .map((s) => (
             <button
               key={s.id}
@@ -463,7 +502,9 @@ export function AdminDashboard({
             <span className="text-foreground">{current.label}</span>
           </nav>
           <div className="ml-auto flex w-full min-w-0 items-center justify-end gap-2 sm:w-auto">
-            <Badge value={me.role} />
+            <Badge
+              value={roleLabels[me.role as keyof typeof roleLabels] ?? me.role}
+            />
             <Button
               variant="ghost"
               size="icon"
@@ -582,26 +623,36 @@ export function AdminDashboard({
                   />
                   Refresh
                 </Button>
-                {me.role === 'owner' && !ownerView && !controlView && (
-                  <Button
-                    size="sm"
-                    onClick={() => void sync()}
-                    disabled={syncing}
-                  >
-                    {syncing ? 'Synchronizing…' : 'Sync accounts'}
-                  </Button>
-                )}
+                {me.role === 'owner' &&
+                  !ownerView &&
+                  !controlView &&
+                  !policyView && (
+                    <Button
+                      size="sm"
+                      onClick={() => void sync()}
+                      disabled={syncing}
+                    >
+                      {syncing ? 'Synchronizing…' : 'Sync accounts'}
+                    </Button>
+                  )}
               </div>
             )}
           </div>
-          {controlView ? (
+          {policyView ? (
+            <PolicySectionView
+              key={section}
+              section={policyView.id}
+              role={me.role}
+              refresh={refresh}
+            />
+          ) : controlView ? (
             me.role === 'owner' ? (
               <ControlCenter refresh={refresh} />
             ) : (
               <p role="alert">Owner access required.</p>
             )
           ) : ownerView ? (
-            me.role === 'owner' ? (
+            canView(section, me.role) ? (
               <OwnerOperations
                 key={section}
                 section={ownerView.id}
@@ -612,7 +663,7 @@ export function AdminDashboard({
               <p role="alert">Owner access required.</p>
             )
           ) : monitoringSections.some((s) => s.id === section) ? (
-            me.role === 'owner' ? (
+            canView(section, me.role) ? (
               <Monitoring
                 key={section}
                 section={section as MonitoringSection}
@@ -709,9 +760,17 @@ export function AdminDashboard({
                         <div className="relative min-w-48 flex-1">
                           <Search className="absolute top-3 left-3 size-4 text-muted-foreground" />
                           <Input
-                            aria-label="Search users"
+                            aria-label={
+                              section === 'audit'
+                                ? 'Search audit records'
+                                : 'Search users'
+                            }
                             className="pl-9"
-                            placeholder="Search name, email, or user ID"
+                            placeholder={
+                              section === 'audit'
+                                ? 'Search actor, action, or target ID'
+                                : 'Search name, email, or user ID'
+                            }
                             value={q}
                             onChange={(e) => setQ(e.target.value)}
                           />
@@ -890,7 +949,13 @@ export function AdminDashboard({
                                           : 'Unverified'}
                                       </td>
                                       <td className="px-4 py-4">
-                                        <Badge value={u.role} />
+                                        <Badge
+                                          value={
+                                            roleLabels[
+                                              u.role as keyof typeof roleLabels
+                                            ] ?? u.role
+                                          }
+                                        />
                                       </td>
                                       <td className="px-4 py-4">
                                         <Button
@@ -1013,7 +1078,11 @@ export function AdminDashboard({
                   {[
                     ['User ID', detail.user.id],
                     ['Email', detail.user.email],
-                    ['Role', pretty(detail.user.role)],
+                    [
+                      'Role',
+                      roleLabels[detail.user.role as keyof typeof roleLabels] ??
+                        pretty(detail.user.role),
+                    ],
                     ['Status', pretty(detail.user.status)],
                     ['Registered', date(detail.user.registered_at)],
                     ['Last login', date(detail.user.last_login)],
@@ -1097,24 +1166,24 @@ export function AdminDashboard({
                       </Button>
                       {me.role === 'owner' && (
                         <>
-                          <Button
-                            variant="outline"
-                            disabled={detail.user.status === 'deleting'}
-                            onClick={() => {
-                              setAction({
-                                user: detail.user,
-                                action: 'role',
-                                role:
-                                  detail.user.role === 'admin'
-                                    ? 'student'
-                                    : 'admin',
-                              })
-                              setConfirmation('')
-                            }}
-                          >
-                            Make{' '}
-                            {detail.user.role === 'admin' ? 'Student' : 'Admin'}
-                          </Button>
+                          {detail.user.status !== 'deleting' && (
+                            <Select
+                              label="Change administrative role"
+                              value={detail.user.role}
+                              options={assignableRoles.map((role) => [
+                                role,
+                                roleLabels[role],
+                              ])}
+                              onChange={(role) => {
+                                setAction({
+                                  user: detail.user,
+                                  action: 'role',
+                                  role,
+                                })
+                                setConfirmation('')
+                              }}
+                            />
+                          )}
                           <Button
                             variant="destructive"
                             onClick={() => {
@@ -1149,12 +1218,12 @@ export function AdminDashboard({
           <DialogHeader>
             <DialogTitle>
               {action?.action === 'role'
-                ? `Change role to ${action.role}`
+                ? `Change role to ${roleLabels[action.role as keyof typeof roleLabels] ?? action.role}`
                 : `${pretty(action?.action || '')} account`}
             </DialogTitle>
             <DialogDescription>
               {action?.action === 'delete'
-                ? 'Permanently removes the Identity account, workspace, uploaded files, and personal activity history. Security audit records retain IDs for up to 365 days. This cannot be undone. If cleanup fails the account stays blocked and deletion can be retried.'
+                ? 'Permanently removes the Identity account, workspace, uploaded files, and personal activity history. Protected audit and privacy request records retain IDs. This cannot be undone. If cleanup fails the account stays blocked and deletion can be retried.'
                 : action?.action === 'role'
                   ? 'This changes access to privileged administration operations. The Owner role cannot be assigned here.'
                   : 'Suspension blocks all server APIs and future logins. Reactivation restores access; it does not change existing data.'}

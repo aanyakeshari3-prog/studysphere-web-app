@@ -42,6 +42,7 @@ import {
 } from '@/components/ui/select'
 import { PageHeader } from '@/components/page-header'
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { AccountPrivacy } from '@/components/account-privacy'
 import { FieldError } from '@/components/field-error'
 import { LogoMark } from '@/components/logo'
 import { FeedbackForm } from '@/components/workspace/engagement'
@@ -324,6 +325,7 @@ function SettingsPage() {
               </Button>
             </CardContent>
           </Card>
+          <AccountPrivacy />
         </div>
 
         {/* About */}

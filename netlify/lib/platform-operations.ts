@@ -223,6 +223,12 @@ export async function changePlatform(
 ) {
   const parsed = platformMutation.safeParse(input)
   const metadata = parsed.success ? changeMetadata(parsed.data) : {}
+  const target =
+    parsed.success && parsed.data.action === 'platform.feature'
+      ? parsed.data.feature
+      : input.action === 'platform.maintenance'
+        ? 'maintenance'
+        : 'platform-configuration'
   try {
     if (!parsed.success)
       throw new HttpError(400, 'Check the configuration fields and UTC dates.')
@@ -281,13 +287,19 @@ export async function changePlatform(
         configKey,
         JSON.stringify(next),
       ])
-      await audit(client, actor, change.action, null, { ...metadata })
+      await audit(client, actor, change.action, target, { ...metadata })
     })
   } catch (error) {
     await pool()
       .query(
-        "INSERT INTO admin_audit(id,admin_id,action,result,metadata) VALUES($1,$2,$3,'failure',$4)",
-        [crypto.randomUUID(), actor, input.action, JSON.stringify(metadata)],
+        "INSERT INTO admin_audit(id,admin_id,action,target_id,result,metadata) VALUES($1,$2,$3,$4,'failure',$5)",
+        [
+          crypto.randomUUID(),
+          actor,
+          input.action,
+          target,
+          JSON.stringify(metadata),
+        ],
       )
       .catch(() => {})
     throw error

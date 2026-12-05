@@ -1,13 +1,24 @@
 import { measure } from '../lib/monitoring'
 import { transactionEvent } from '../lib/transaction-event'
 import { protectedHandler } from '../lib/protected-handler'
-import { recordEvent } from '../lib/admin-core'
+import { HttpError, errorResponse, recordEvent } from '../lib/admin-core'
+import {
+  lockResources,
+  readResources,
+  storageBytes,
+} from '../lib/resource-controls'
+import { transaction } from '../lib/phase-three'
+import {
+  matchesUploadType,
+  maxUploadBytes,
+  uploadTypes,
+} from '../../src/lib/resource-policy'
 import { getUser } from '@netlify/identity'
 import { getStore } from '@netlify/blobs'
 import { and, eq, desc } from 'drizzle-orm'
 import { database } from '../../db/index'
 import { documents } from '../../db/schema'
-export default protectedHandler(async (req: Request) => {
+export default protectedHandler(async (req, _actor, _platform, client) => {
   const user = await getUser()
   if (!user) return Response.json({ error: 'Please sign in.' }, { status: 401 })
   if (
@@ -58,62 +69,100 @@ export default protectedHandler(async (req: Request) => {
     if (req.method === 'POST') {
       const form = await req.formData()
       const file = form.get('file')
-      if (!(file instanceof File) || file.size > 4_000_000 || file.size === 0) {
+      if (
+        !(file instanceof File) ||
+        file.size > maxUploadBytes ||
+        file.size === 0
+      ) {
         await report('failure', 400, undefined, undefined, 'invalid_size')
         return Response.json(
           { error: 'Choose a file between 1 byte and 4 MB.' },
           { status: 400 },
         )
       }
-      const extension = file.name.split('.').pop()?.toLowerCase()
-      const types: Record<string, string> = {
-        pdf: 'application/pdf',
-        docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        txt: 'text/plain',
-        png: 'image/png',
-        jpg: 'image/jpeg',
-        jpeg: 'image/jpeg',
-        webp: 'image/webp',
-      }
-      if (!extension || !types[extension]) {
+      const extension = file.name
+        .split('.')
+        .pop()
+        ?.toLowerCase() as keyof typeof uploadTypes
+      if (!extension || !Object.hasOwn(uploadTypes, extension)) {
         await report('failure', 400, undefined, undefined, 'unsupported_type')
         return Response.json(
           { error: 'Supported files: PDF, DOCX, TXT, PNG, JPEG and WebP.' },
           { status: 400 },
         )
       }
+      const type = uploadTypes[extension]
+      const bytes = await file.arrayBuffer()
+      if (!matchesUploadType(extension, new Uint8Array(bytes)))
+        throw new HttpError(
+          400,
+          'The file contents do not match its extension.',
+        )
       const fileId = crypto.randomUUID()
       const key = `${user.id}/${fileId}`
-      await getStore('study-documents').set(key, await file.arrayBuffer())
-      try {
-        const row = await db.transaction(async (tx) => {
-          const [row] = await tx
-            .insert(documents)
-            .values({
-              id: fileId,
-              userId: user.id,
-              name: file.name.slice(0, 200),
-              type: types[extension],
-              size: file.size,
-              notebookId: String(form.get('notebookId') || '').slice(0, 100),
-              extractedText: String(form.get('text') || '').slice(0, 200000),
-            })
-            .returning()
-          await transactionEvent(
-            tx,
+      const saved = await transaction(async (client) => {
+        await lockResources(client)
+        const { value } = await readResources(client)
+        if (file.size > value.uploadBytes)
+          throw new HttpError(
+            413,
+            `This upload exceeds the ${value.uploadBytes.toLocaleString('en-US')} byte limit.`,
+          )
+        if (!value.fileTypes.includes(type))
+          throw new HttpError(
+            415,
+            'This file type is currently disabled for uploads.',
+          )
+        if (
+          value.storagePerUser &&
+          (await storageBytes(client, user.id)) + file.size >
+            value.storagePerUser
+        )
+          throw new HttpError(
+            409,
+            'Your document storage limit is reached. Remove an unneeded file or contact the Owner.',
+          )
+        if (
+          value.storageGlobal &&
+          (await storageBytes(client)) + file.size > value.storageGlobal
+        )
+          throw new HttpError(
+            409,
+            'StudySphere document storage is at capacity. Please contact the Owner.',
+          )
+        const store = getStore('study-documents')
+        await store.set(key, bytes)
+        try {
+          const { rows } = await client.query(
+            `INSERT INTO documents(id,user_id,name,type,size,notebook_id,extracted_text)
+            VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,user_id AS "userId",name,type,size,notebook_id AS "notebookId",extracted_text AS "extractedText",created_at AS "createdAt"`,
+            [
+              fileId,
+              user.id,
+              file.name.slice(0, 200),
+              type,
+              file.size,
+              String(form.get('notebookId') || '').slice(0, 100),
+              String(form.get('text') || '').slice(0, 200000),
+            ],
+          )
+          await recordEvent(
             user.id,
             'document.uploaded',
             'documents',
+            'success',
             { bytes: file.size },
+            undefined,
+            client,
           )
-          return row
-        })
-        await report('success', 200, file.size, types[extension])
-        return Response.json(row)
-      } catch (error) {
-        await getStore('study-documents').delete(key)
-        throw error
-      }
+          return rows[0]
+        } catch (error) {
+          await store.delete(key)
+          throw error
+        }
+      }, client)
+      await report('success', 200, file.size, type)
+      return Response.json(saved)
     }
     if (!id) return new Response(null, { status: 400 })
     const condition = and(eq(documents.id, id), eq(documents.userId, user.id))
@@ -166,7 +215,17 @@ export default protectedHandler(async (req: Request) => {
       return Response.json({ ok: true })
     }
     return new Response(null, { status: 405 })
-  } catch {
+  } catch (error) {
+    if (error instanceof HttpError) {
+      await report(
+        'failure',
+        error.status,
+        undefined,
+        undefined,
+        'upload_rejected',
+      )
+      return errorResponse(error)
+    }
     await report('failure', 503, undefined, undefined, 'storage_unavailable')
     return Response.json(
       { error: 'Document storage is unavailable. Please retry.' },

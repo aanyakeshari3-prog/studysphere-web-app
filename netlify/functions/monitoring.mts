@@ -3,6 +3,7 @@ import { z } from 'zod'
 import {
   pool,
   requireActive,
+  requirePermission,
   rateLimit,
   sameOrigin,
   dateRange,
@@ -11,6 +12,7 @@ import {
   errorResponse,
 } from '../lib/admin-core'
 import { csvCell, settings } from '../lib/monitoring'
+import { platformRestriction, platformStatus } from '../lib/platform-operations'
 export { csvCell } from '../lib/monitoring'
 const price = z
   .object({
@@ -42,8 +44,14 @@ export default async (req: Request) => {
     const user = await getUser()
     if (!user) throw new HttpError(401, 'Please sign in.')
     const actor = await requireActive(user)
-    if (actor.role !== 'owner')
-      throw new HttpError(403, 'Owner access required.')
+    if (actor.role !== 'owner') {
+      const view = new URL(req.url).searchParams.get('view') || 'ai'
+      if (req.method !== 'GET' || !['ai', 'storage'].includes(view))
+        throw new HttpError(403, 'Owner access required.')
+      requirePermission(actor, 'usageReports')
+      const restriction = platformRestriction(await platformStatus(actor))
+      if (restriction) return restriction
+    }
     await rateLimit(actor.id, req.method !== 'GET')
     const db = pool(),
       p = new URL(req.url).searchParams
@@ -166,13 +174,14 @@ export default async (req: Request) => {
       throw new HttpError(400, 'Unknown monitoring section.')
     const { start, end } = dateRange(p),
       page = pageNumber(p)
-    const q = p.get('q') || '',
+    const aggregateOnly = actor.role === 'analyst'
+    const q = aggregateOnly ? '' : p.get('q') || '',
       severity = p.get('severity') || '',
       status = p.get('status') || '',
       category = p.get('category') || '',
       feature = p.get('feature') || '',
       provider = p.get('provider') || '',
-      uid = p.get('user') || ''
+      uid = aggregateOnly ? '' : p.get('user') || ''
     if (
       [q, severity, status, category, feature, provider, uid].some(
         (v) => v.length > 150,
@@ -228,10 +237,12 @@ export default async (req: Request) => {
         } as Record<string, string>
       )[p.get('sort') || 'newest'] || 'requests DESC'
     const [records, stats, days, groups, users, months] = await Promise.all([
-      db.query(
-        `${cte} SELECT * FROM filtered ORDER BY ${order} LIMIT 25 OFFSET $11`,
-        [...values, (page - 1) * 25],
-      ),
+      aggregateOnly
+        ? { rows: [] }
+        : db.query(
+            `${cte} SELECT * FROM filtered ORDER BY ${order} LIMIT 25 OFFSET $11`,
+            [...values, (page - 1) * 25],
+          ),
       db.query(
         `${cte} SELECT count(*)::int AS total,count(*) FILTER(WHERE status='success')::int AS successful,count(*) FILTER(WHERE status='failure')::int AS failed,
         count(*) FILTER(WHERE created_at>=date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::int AS today,
@@ -256,10 +267,12 @@ export default async (req: Request) => {
         `${cte} SELECT feature,provider,model,file_type,count(*)::int AS events,count(*) FILTER(WHERE status='failure')::int AS failed,round(avg(duration_ms))::int AS average_ms,sum(input_tokens+output_tokens)::float8 AS tokens,sum(estimated_cost)::float8 AS estimated_cost FROM filtered GROUP BY 1,2,3,4 ORDER BY events DESC LIMIT 50`,
         values,
       ),
-      db.query(
-        `${cte} SELECT user_id,name,count(*)::int AS requests,count(*) FILTER(WHERE status='success')::int AS successful,count(*) FILTER(WHERE status='failure')::int AS failed,sum(input_tokens+output_tokens)::float8 AS tokens,sum(estimated_cost)::float8 AS estimated_cost,max(created_at) AS last_request FROM filtered WHERE user_id IS NOT NULL GROUP BY 1,2 ORDER BY ${userOrder},user_id LIMIT 25 OFFSET $11`,
-        [...values, (page - 1) * 25],
-      ),
+      aggregateOnly
+        ? { rows: [] }
+        : db.query(
+            `${cte} SELECT user_id,name,count(*)::int AS requests,count(*) FILTER(WHERE status='success')::int AS successful,count(*) FILTER(WHERE status='failure')::int AS failed,sum(input_tokens+output_tokens)::float8 AS tokens,sum(estimated_cost)::float8 AS estimated_cost,max(created_at) AS last_request FROM filtered WHERE user_id IS NOT NULL GROUP BY 1,2 ORDER BY ${userOrder},user_id LIMIT 25 OFFSET $11`,
+            [...values, (page - 1) * 25],
+          ),
       db.query(
         `${cte} SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM') AS month,count(*)::int AS events,sum(estimated_cost)::float8 AS estimated_cost,sum(CASE WHEN status='success' AND feature='upload' THEN bytes WHEN status='success' AND feature='delete' THEN -bytes ELSE 0 END)::float8 AS net_bytes FROM filtered GROUP BY 1 ORDER BY 1`,
         values,
@@ -285,10 +298,12 @@ export default async (req: Request) => {
           db.query(`SELECT count(*)::int AS files,coalesce(sum(size),0)::float8 AS bytes,round(avg(size))::int AS average_bytes,
           count(*) FILTER(WHERE created_at>=date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::int AS uploaded_today,
           count(*) FILTER(WHERE created_at>=date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')::int AS uploaded_month FROM documents`),
-          db.query(
-            `SELECT d.user_id,a.name,count(*)::int AS files,sum(size)::float8 AS bytes,max(d.created_at) AS last_upload FROM documents d LEFT JOIN admin_accounts a ON a.id=d.user_id WHERE ($1='' OR d.user_id=$1) AND (coalesce(a.name,'') ILIKE $2 OR d.user_id ILIKE $2) GROUP BY 1,2 ORDER BY bytes DESC LIMIT 25 OFFSET $3`,
-            [uid, `%${q}%`, (page - 1) * 25],
-          ),
+          aggregateOnly
+            ? { rows: [] }
+            : db.query(
+                `SELECT d.user_id,a.name,count(*)::int AS files,sum(size)::float8 AS bytes,max(d.created_at) AS last_upload FROM documents d LEFT JOIN admin_accounts a ON a.id=d.user_id WHERE ($1='' OR d.user_id=$1) AND (coalesce(a.name,'') ILIKE $2 OR d.user_id ILIKE $2) GROUP BY 1,2 ORDER BY bytes DESC LIMIT 25 OFFSET $3`,
+                [uid, `%${q}%`, (page - 1) * 25],
+              ),
           db.query(
             'SELECT type,count(*)::int AS files,sum(size)::float8 AS bytes FROM documents GROUP BY type ORDER BY bytes DESC',
           ),

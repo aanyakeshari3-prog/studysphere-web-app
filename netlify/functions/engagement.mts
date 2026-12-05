@@ -9,6 +9,7 @@ import {
   sameOrigin,
 } from '../lib/admin-core'
 import { protectedHandler } from '../lib/protected-handler'
+import { checkWorkspaceRate } from '../lib/resource-controls'
 import {
   addSupport,
   addSupportReply,
@@ -64,6 +65,7 @@ export default async (req: Request) => {
     const actor = await requireActive(identity)
     const restriction = platformRestriction(await platformStatus(actor))
     if (restriction) return restriction
+    await checkWorkspaceRate(actor.id)
     await rateLimit(actor.id)
     const p = new URL(req.url).searchParams
     if (p.get('view') === 'support')

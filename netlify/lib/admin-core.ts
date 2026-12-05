@@ -1,5 +1,10 @@
 import { getDatabase } from '@netlify/database'
 import { admin, type User } from '@netlify/identity'
+import {
+  assignableRoles,
+  hasPermission,
+  type Permission,
+} from '../../src/lib/admin-permissions'
 
 export const pool = () => getDatabase().pool
 export const ownerId = () => process.env.STUDYSPHERE_OWNER_USER_ID?.trim() || ''
@@ -30,9 +35,19 @@ export class HttpError extends Error {
 export function ownerRole(id: string, role: string) {
   return ownerId() && id === ownerId()
     ? 'owner'
-    : role === 'admin'
-      ? 'admin'
+    : assignableRoles.includes(role as (typeof assignableRoles)[number])
+      ? role
       : 'student'
+}
+export function requirePermission(
+  actor: { role: string },
+  permission: Permission,
+) {
+  if (!hasPermission(actor.role, permission))
+    throw new HttpError(
+      403,
+      'You do not have permission to access this administration feature.',
+    )
 }
 export function canManage(
   actor: { id: string; role: string },
@@ -154,9 +169,10 @@ export async function recordEvent(
   status = 'success',
   metadata: Record<string, number | boolean> = {},
   correlationId?: string,
+  db: Pick<ReturnType<typeof pool>, 'query'> = pool(),
 ) {
   // Callers supply fixed event names and numeric/boolean metadata only; never accept client event payloads.
-  await pool().query(
+  await db.query(
     `INSERT INTO activity_events(id,user_id,type,feature,status,metadata,correlation_id) VALUES($1,$2,$3,$4,$5,$6,$7)`,
     [
       crypto.randomUUID(),
@@ -169,10 +185,9 @@ export async function recordEvent(
     ],
   )
   if (userId && status === 'success' && type !== 'password.reset.requested')
-    await pool().query(
-      'UPDATE admin_accounts SET last_active=now() WHERE id=$1',
-      [userId],
-    )
+    await db.query('UPDATE admin_accounts SET last_active=now() WHERE id=$1', [
+      userId,
+    ])
 }
 export function errorResponse(error: unknown) {
   return Response.json(

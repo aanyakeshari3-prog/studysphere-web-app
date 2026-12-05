@@ -56,10 +56,13 @@ vi.mock('openai', () => {
 import workspace from '../../netlify/functions/workspace.mts'
 import documents from '../../netlify/functions/documents.mts'
 import ai from '../../netlify/functions/study-ai.mts'
+import { defaultResources } from './resource-policy'
 beforeEach(() => {
   vi.clearAllMocks()
   query.mockResolvedValue([])
-  policyQuery.mockResolvedValue({ rows: [] })
+  policyQuery.mockImplementation(async (sql: string) => ({
+    rows: sql.includes('INSERT INTO admin_rate_limits') ? [{ count: 1 }] : [],
+  }))
   user.mockResolvedValue(null)
 })
 it('rejects anonymous reads, uploads, saves and AI requests before accessing storage', async () => {
@@ -189,24 +192,91 @@ it('does not disclose another account document even with a supplied document ID'
   expect(params).toContain('other-private-file')
 })
 
-function configure(features: Record<string, { enabled: boolean }>) {
-  policyQuery.mockImplementation(async (sql: string) => ({
-    rows: sql.startsWith('SELECT value')
-      ? [
-          {
-            value: {
-              version: 'initial',
-              features,
-              maintenance: {
-                enabled: false,
-                message: '',
-                startsAt: null,
-                endsAt: null,
+it('rejects uploads by size, allowed format, and storage capacity before any write', async () => {
+  user.mockResolvedValue({ id: 'student-one' })
+  const upload = () => {
+    const form = new FormData()
+    form.set('file', new File(['abcd'], 'notes.txt', { type: 'text/plain' }))
+    return documents(
+      new Request('https://study.test/api/documents', {
+        method: 'POST',
+        body: form,
+      }),
+    )
+  }
+  for (const [policy, status, id] of [
+    [{ ...defaultResources, uploadBytes: 3 }, 413, undefined],
+    [{ ...defaultResources, fileTypes: ['application/pdf'] }, 415, undefined],
+    [{ ...defaultResources, storagePerUser: 25 }, 409, 'student-one'],
+    [{ ...defaultResources, storageGlobal: 25 }, 409, undefined],
+  ] as const) {
+    policyQuery.mockClear()
+    policyQuery.mockImplementation(async (sql: string, params?: string[]) => ({
+      rows:
+        params?.[0] === 'resource_policy:v1'
+          ? [
+              {
+                value: { value: policy, updatedAt: '2026-12-05T00:00:00.000Z' },
+              },
+            ]
+          : sql.includes('sum(size)')
+            ? [{ bytes: '22' }]
+            : [],
+    }))
+    expect((await upload()).status).toBe(status)
+    if (status === 409)
+      expect(
+        policyQuery.mock.calls.find(([sql]) => sql.includes('sum(size)'))?.[1],
+      ).toEqual(id ? [id] : [])
+    expect(insert).not.toHaveBeenCalled()
+  }
+})
+
+it('does not send an AI provider request when database admission denies it', async () => {
+  user.mockResolvedValue({ id: 'student-one' })
+  policyQuery.mockImplementation(async (_sql: string, params?: string[]) => ({
+    rows:
+      params?.[0] === 'resource_policy:v1'
+        ? [
+            {
+              value: {
+                value: { ...defaultResources, aiPerUser: 1 },
+                updatedAt: '2026-12-05T00:00:00.000Z',
               },
             },
-          },
-        ]
-      : [],
+          ]
+        : [],
+  }))
+  const response = await ai(
+    new Request('https://study.test/api/study-ai', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'Summarize', content: 'Study notes' }),
+    }),
+  )
+  expect(response.status).toBe(429)
+  expect(aiCreate).not.toHaveBeenCalled()
+})
+
+function configure(features: Record<string, { enabled: boolean }>) {
+  policyQuery.mockImplementation(async (sql: string, args?: string[]) => ({
+    rows: sql.includes('INSERT INTO admin_rate_limits')
+      ? [{ count: 1 }]
+      : sql.startsWith('SELECT value') && args?.[0] === 'platform:operations'
+        ? [
+            {
+              value: {
+                version: 'initial',
+                features,
+                maintenance: {
+                  enabled: false,
+                  message: '',
+                  startsAt: null,
+                  endsAt: null,
+                },
+              },
+            },
+          ]
+        : [],
   }))
 }
 
@@ -247,7 +317,9 @@ it('blocks disabled document operations and AI provider calls before storage or 
     ).status,
   ).toBe(503)
   expect(aiCreate).not.toHaveBeenCalled()
-  aiCreate.mockResolvedValue({ choices: [{ message: { content: 'Summary' } }] })
+  aiCreate.mockResolvedValue({
+    choices: [{ message: { content: 'Summary' } }],
+  })
   expect((await ai(summarize())).status).toBe(200)
 })
 
