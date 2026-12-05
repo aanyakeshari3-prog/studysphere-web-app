@@ -1,4 +1,6 @@
 import { measure } from './monitoring'
+import { checkWorkspaceRate } from './resource-controls'
+import type { Client } from './phase-three'
 import { getUser } from '@netlify/identity'
 import type {
   PlatformFeature,
@@ -18,6 +20,7 @@ export function protectedHandler(
     req: Request,
     actor: Awaited<ReturnType<typeof requireActive>>,
     status: PlatformStatus,
+    client: Client,
   ) => Promise<Response>,
   feature?: PlatformFeature,
 ) {
@@ -62,8 +65,9 @@ export function protectedHandler(
       const status = await platformStatus(actor, client)
       const restriction = platformRestriction(status, feature)
       if (restriction) return restriction
+      await checkWorkspaceRate(actor.id, client)
       await syncAccount(user)
-      return report(await handler(req, actor, status), user.id)
+      return report(await handler(req, actor, status, client), user.id)
     } catch (error) {
       return report(errorResponse(error), user.id)
     } finally {
@@ -71,8 +75,9 @@ export function protectedHandler(
         await client.query('SELECT pg_advisory_unlock(hashtext($1))', [
           `account:${user.id}`,
         ])
-      } finally {
         client.release()
+      } catch {
+        client.release(true)
       }
     }
   }

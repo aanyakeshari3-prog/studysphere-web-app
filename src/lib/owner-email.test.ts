@@ -126,7 +126,7 @@ describe("normal Student", () => {
     }));
     expect(await roleOf(await admin(adminReq()))).toBe("admin");
     expect(
-      (await monitoring(new Request("https://study.test/api/monitoring")))
+      (await monitoring(new Request("https://study.test/api/monitoring?view=settings")))
         .status,
     ).toBe(403);
   });

@@ -1,13 +1,26 @@
 import { pool } from '../lib/admin-core'
-// Fixed retention policy: 90 days of activity, 365 days of audit, no private content.
+import { readGovernance } from '../lib/governance'
+import { transaction } from '../lib/phase-three'
 export default async () => {
   const db = pool()
-  await db.query(
-    "DELETE FROM activity_events WHERE created_at < now()-interval '90 days'",
-  )
-  await db.query(
-    "DELETE FROM admin_audit WHERE created_at < now()-interval '365 days'",
-  )
+  await transaction(async (client) => {
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtext('studysphere-retention-policy'))",
+    )
+    const { value } = await readGovernance(client)
+    await client.query(
+      `DELETE FROM activity_events WHERE created_at < now()-make_interval(days => $1)
+        AND (feature NOT IN ('authentication','account') OR created_at < now()-interval '365 days')`,
+      [value.activityDays],
+    )
+    await client.query(
+      `DELETE FROM admin_audit WHERE created_at < now()-make_interval(days => $1)
+        AND action NOT LIKE 'privacy.%' AND action NOT LIKE 'platform.%' AND action NOT LIKE 'account.%'
+        AND action NOT LIKE 'governance.%' AND action NOT LIKE 'resources.%'
+        AND action NOT LIKE 'request.%'`,
+      [value.auditDays],
+    )
+  })
   await db.query(
     "DELETE FROM monitor_events WHERE created_at < now()-interval '90 days'",
   )

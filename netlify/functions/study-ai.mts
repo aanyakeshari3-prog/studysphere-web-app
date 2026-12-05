@@ -1,10 +1,11 @@
 import { measure } from '../lib/monitoring'
 import { protectedHandler } from '../lib/protected-handler'
-import { recordEvent } from '../lib/admin-core'
+import { HttpError, errorResponse, recordEvent } from '../lib/admin-core'
+import { reserveAiRequest } from '../lib/resource-controls'
 import { getUser } from '@netlify/identity'
 import OpenAI from 'openai'
 import { platformRestriction } from '../lib/platform-operations'
-export default protectedHandler(async (req, _actor, status) => {
+export default protectedHandler(async (req, _actor, status, client) => {
   const user = await getUser()
   if (!user) return Response.json({ error: 'Please sign in.' }, { status: 401 })
   if (req.method !== 'POST') return new Response(null, { status: 405 })
@@ -65,6 +66,7 @@ export default protectedHandler(async (req, _actor, status) => {
       )
     feature = action
     await recordEvent(user.id, 'ai.request.initiated', 'ai')
+    await reserveAiRequest(user.id, client)
     const response = await new OpenAI({
       timeout: 45000,
       maxRetries: 0,
@@ -111,6 +113,7 @@ export default protectedHandler(async (req, _actor, status) => {
         'No response was returned. Please retry.',
     })
   } catch (error) {
+    if (error instanceof HttpError) return errorResponse(error)
     await recordEvent(user.id, 'ai.request.failed', 'ai', 'failure').catch(
       () => {},
     )

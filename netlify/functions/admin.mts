@@ -4,11 +4,16 @@ import { z } from 'zod'
 import { admin, getUser } from '@netlify/identity'
 import { getStore } from '@netlify/blobs'
 import {
+  adminViewPermission,
+  assignableRoles,
+} from '../../src/lib/admin-permissions'
+import {
   pool,
   ownerId,
   ownerRole,
   syncAccount,
   requireActive,
+  requirePermission,
   rateLimit,
   sameOrigin,
   dateRange,
@@ -25,7 +30,7 @@ const handler = async (req: Request) => {
     const identity = await getUser()
     if (!identity) throw new HttpError(401, 'Please sign in.')
     const actor = await requireActive(identity)
-    if (!['owner', 'admin'].includes(actor.role))
+    if (actor.role === 'student')
       throw new HttpError(403, 'Administrator access required.')
     if (actor.role !== 'owner') {
       const restriction = platformRestriction(await platformStatus(actor))
@@ -46,6 +51,8 @@ const handler = async (req: Request) => {
           name: identity.name || 'Administrator',
           email: identity.email || '',
         })
+      const permission = adminViewPermission(view)
+      if (permission) requirePermission(actor, permission)
       if (view === 'overview' || view === 'analytics') {
         const { start, end } = dateRange(params)
         const [accounts, activity, days, features, recent, state] =
@@ -86,11 +93,17 @@ const handler = async (req: Request) => {
               `SELECT feature,count(*)::int AS events,count(DISTINCT user_id)::int AS users FROM activity_events WHERE created_at >= $1 AND created_at < $2 AND status='success' GROUP BY feature ORDER BY events DESC`,
               [start, end],
             ),
-            db.query(
-              `SELECT e.*,a.name,a.email FROM activity_events e LEFT JOIN admin_accounts a ON a.id=e.user_id WHERE e.created_at >= $1 AND e.created_at < $2 ORDER BY e.created_at DESC LIMIT 12`,
-              [start, end],
-            ),
-            db.query("SELECT value FROM admin_state WHERE key='identity_sync'"),
+            actor.role === 'analyst'
+              ? { rows: [] }
+              : db.query(
+                  `SELECT e.*,a.name,a.email FROM activity_events e LEFT JOIN admin_accounts a ON a.id=e.user_id WHERE e.created_at >= $1 AND e.created_at < $2 ORDER BY e.created_at DESC LIMIT 12`,
+                  [start, end],
+                ),
+            actor.role === 'analyst'
+              ? { rows: [] }
+              : db.query(
+                  "SELECT value FROM admin_state WHERE key='identity_sync'",
+                ),
           ])
         return reply({
           stats: { ...accounts.rows[0], ...activity.rows[0] },
@@ -116,7 +129,7 @@ const handler = async (req: Request) => {
           suspended: "status='suspended'",
           unverified: 'verified_at IS NULL',
           recent: "registered_at>=now()-interval '7 days'",
-          admin: "(role='admin' OR id=$2)",
+          admin: "(role IN ('admin','support','analyst') OR id=$2)",
           student: "(role='student' AND id<>$2)",
         }
         const sorts: Record<string, string> = {
@@ -196,7 +209,7 @@ const handler = async (req: Request) => {
           target,
           ...(audit ? [] : [feature]),
         ]
-        const where = `e.created_at >= $1 AND e.created_at < $2 AND (coalesce(a.name,'') ILIKE $3 OR coalesce(a.email,'') ILIKE $3 OR coalesce(e.${userCol},'') ILIKE $3) AND ($4='' OR e.${typeCol}=$4) AND ($5='' OR e.${statusCol}=$5) AND ($6='' OR e.${userCol}=$6) ${audit ? '' : "AND ($7='' OR e.feature=$7)"}`
+        const where = `e.created_at >= $1 AND e.created_at < $2 AND (coalesce(a.name,'') ILIKE $3 OR coalesce(a.email,'') ILIKE $3 OR coalesce(e.${userCol},'') ILIKE $3 ${audit ? "OR e.action ILIKE $3 OR coalesce(e.target_id,'') ILIKE $3" : ''}) AND ($4='' OR e.${typeCol}=$4) AND ($5='' OR e.${statusCol}=$5) AND ($6='' OR e.${userCol}=$6) ${audit ? '' : "AND ($7='' OR e.feature=$7)"}`
         const join = `FROM ${table} e LEFT JOIN admin_accounts a ON a.id=e.${userCol}`
         const [rows, total] = await Promise.all([
           db.query(
@@ -222,6 +235,7 @@ const handler = async (req: Request) => {
       confirmation?: string
       role?: string
       page?: number
+      privacyRequestId?: string
     }
     try {
       const parsed = z
@@ -236,8 +250,9 @@ const handler = async (req: Request) => {
           ]),
           id: z.string().min(1).max(150).optional(),
           confirmation: z.string().max(150).optional(),
-          role: z.enum(['student', 'admin']).optional(),
+          role: z.enum(assignableRoles).optional(),
           page: z.number().int().min(1).max(100000).optional(),
+          privacyRequestId: z.uuid().optional(),
         })
         .strict()
         .safeParse(JSON.parse(raw))
@@ -248,6 +263,11 @@ const handler = async (req: Request) => {
       throw new HttpError(400, 'Invalid request.')
     }
     const { action, id, confirmation } = body
+    if (body.privacyRequestId && action !== 'delete')
+      throw new HttpError(
+        400,
+        'A privacy request can only be linked to account deletion.',
+      )
     if (action && action !== 'visit')
       auditContext = { id: actor.id, action, target: id }
     if (action === 'sync') {
@@ -340,16 +360,42 @@ const handler = async (req: Request) => {
           'Deletion is in progress. Retry deletion to finish cleanup.',
         )
       if (action === 'role') {
-        if (!['admin', 'student'].includes(body.role || ''))
+        requirePermission({ role: currentRole }, 'roles')
+        if (
+          !body.role ||
+          !assignableRoles.includes(
+            body.role as (typeof assignableRoles)[number],
+          )
+        )
           throw new HttpError(
             400,
-            'Only Admin and Student roles can be assigned.',
+            'Choose an assignable role. Owner cannot be assigned.',
           )
         await client.query('UPDATE admin_accounts SET role=$2 WHERE id=$1', [
           id,
           body.role,
         ])
-      } else
+      } else {
+        if (action === 'delete') {
+          const pending = await client.query(
+            "SELECT id,status FROM privacy_requests WHERE user_id=$1 AND kind='deletion' AND status IN ('pending','approved')",
+            [id],
+          )
+          if (pending.rows[0]?.status === 'pending')
+            throw new HttpError(
+              409,
+              'Review and approve the pending deletion request in Data Governance first.',
+            )
+          if (
+            body.privacyRequestId &&
+            (pending.rows[0]?.id !== body.privacyRequestId ||
+              pending.rows[0]?.status !== 'approved')
+          )
+            throw new HttpError(
+              409,
+              'This deletion request is no longer approved for this account.',
+            )
+        }
         await client.query('UPDATE admin_accounts SET status=$2 WHERE id=$1', [
           id,
           action === 'suspend'
@@ -358,6 +404,7 @@ const handler = async (req: Request) => {
               ? 'deleting'
               : 'active',
         ])
+      }
       await client.query(
         `INSERT INTO admin_audit(id,admin_id,action,target_id,result,metadata) VALUES($1,$2,$3,$4,$5,$6)`,
         [
@@ -439,9 +486,29 @@ const handler = async (req: Request) => {
               [id],
             )
             await cleanup.query(
+              "DELETE FROM admin_rate_limits WHERE (starts_with(key,'resource-ai:') AND right(key,length($1)+6)=':user:' || $1) OR (starts_with(key,'resource-api:') AND right(key,length($1)+1)=':' || $1)",
+              [id],
+            )
+            await cleanup.query(
               "UPDATE admin_accounts SET email='',name='',role='student',status='deleted',verified_at=NULL,registered_at=NULL,last_login=NULL,last_active=NULL WHERE id=$1",
               [id],
             )
+            const completed = await cleanup.query(
+              "UPDATE privacy_requests SET status=CASE WHEN kind='deletion' THEN 'completed' ELSE 'cancelled' END,updated_at=now() WHERE user_id=$1 AND status IN ('pending','approved') RETURNING id,kind",
+              [id],
+            )
+            for (const request of completed.rows)
+              await cleanup.query(
+                "INSERT INTO admin_audit(id,admin_id,action,target_id,result) VALUES($1,$2,$3,$4,'success')",
+                [
+                  crypto.randomUUID(),
+                  actor.id,
+                  request.kind === 'deletion'
+                    ? 'privacy.deletion.completed'
+                    : 'privacy.export.cancelled',
+                  request.id,
+                ],
+              )
             await cleanup.query(
               "INSERT INTO admin_audit(id,admin_id,action,target_id,result) VALUES($1,$2,'account.delete.completed',$3,'success')",
               [crypto.randomUUID(), actor.id, id],
