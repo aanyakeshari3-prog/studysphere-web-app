@@ -260,9 +260,9 @@ function SupportRequests({ revision }: { revision: number }) {
             }
           }}
         >
-          <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
-            <DialogHeader>
-              <DialogTitle>{selected.title}</DialogTitle>
+          <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto p-4 sm:max-w-xl sm:p-6">
+            <DialogHeader className="pr-6">
+              <DialogTitle className="wrap-anywhere">{selected.title}</DialogTitle>
               <DialogDescription>
                 Messages between you and the StudySphere Owner.
               </DialogDescription>

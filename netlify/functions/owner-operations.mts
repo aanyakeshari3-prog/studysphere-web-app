@@ -14,6 +14,7 @@ import {
   reportCsv,
   reportSelection,
 } from '../lib/admin-reports'
+import { reportPdf } from '../lib/report-pdf'
 import {
   addSupportReply,
   announcementArchive,
@@ -65,7 +66,7 @@ const actions = z.discriminatedUnion('action', [
     action: z.literal('archive-announcement'),
     data: announcementArchive,
   }),
-  z.object({ action: z.enum(['report', 'csv', 'print']) }),
+  z.object({ action: z.enum(['report', 'csv', 'pdf', 'print']) }),
 ])
 
 const alertStatuses = z.enum(['all', 'open', 'unread', 'resolved', 'dismissed'])
@@ -152,6 +153,7 @@ async function handler(req: Request) {
         break
       case 'report':
       case 'csv':
+      case 'pdf':
       case 'print': {
         const selection = reportSelection(p)
         const result =
@@ -165,16 +167,21 @@ async function handler(req: Request) {
           null,
           selection,
         )
-        if (action.action === 'csv' && result)
-          return new Response(reportCsv(result), {
-            headers: {
-              ...privateHeaders,
-              'Content-Type': 'text/csv; charset=utf-8',
-              'Content-Disposition':
-                'attachment; filename="studysphere-report.csv"',
-              'X-Content-Type-Options': 'nosniff',
+        if ((action.action === 'csv' || action.action === 'pdf') && result)
+          return new Response(
+            action.action === 'pdf' ? reportPdf(result) : reportCsv(result),
+            {
+              headers: {
+                ...privateHeaders,
+                'Content-Type':
+                  action.action === 'pdf'
+                    ? 'application/pdf'
+                    : 'text/csv; charset=utf-8',
+                'Content-Disposition': `attachment; filename="studysphere-report.${action.action}"`,
+                'X-Content-Type-Options': 'nosniff',
+              },
             },
-          })
+          )
         return reply(result ?? { ok: true })
       }
     }

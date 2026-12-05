@@ -195,9 +195,9 @@ function Editor({
         if (!open) close()
       }}
     >
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
+      <DialogContent className="max-h-[90dvh] grid-cols-1 overflow-y-auto p-4 sm:max-w-xl sm:p-6">
+        <DialogHeader className="pr-6">
+          <DialogTitle className="wrap-anywhere">{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         {children}
@@ -388,7 +388,7 @@ function Alerts({
     }
   }
   return (
-    <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
+    <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
       <Panel
         title="Alert history"
         description="One alert per ongoing condition. After recovery, the cooldown limits repeat notifications."
@@ -440,7 +440,7 @@ function Alerts({
                         <Badge value="unread" />
                       )}
                     </div>
-                    <p className="text-sm break-words">{row.message}</p>
+                    <p className="text-sm wrap-anywhere">{row.message}</p>
                     <p className="text-xs text-muted-foreground">
                       First {date(row.created_at)} · Last {date(row.last_seen)}{' '}
                       · {row.occurrences} breaching evaluations
@@ -684,7 +684,7 @@ function Support({ refresh }: { refresh: number }) {
     >
       <div className="flex flex-wrap items-center gap-2 p-4">
         <form
-          className="flex min-w-0 gap-2"
+          className="flex w-full min-w-0 gap-2 sm:w-auto"
           onSubmit={(event) => {
             event.preventDefault()
             filter('q', search)
@@ -840,7 +840,7 @@ function AnnouncementEditor({
       description="Use plain text. Only published announcements within their publication window are visible."
       close={close}
     >
-      <form onSubmit={submit} className="grid gap-4 text-sm">
+      <form onSubmit={submit} className="grid grid-cols-1 gap-4 text-sm">
         <label className="grid gap-1">
           Title
           <Input
@@ -862,7 +862,7 @@ function AnnouncementEditor({
             onChange={(event) => setMessage(event.target.value)}
           />
         </label>
-        <div className="grid gap-1">
+        <div className="grid grid-cols-1 gap-1">
           <span>Audience</span>
           <Select
             label="Audience"
@@ -900,7 +900,7 @@ function AnnouncementEditor({
             ))}
           </fieldset>
         )}
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label className="grid gap-1">
             Publish at (local)
             <Input
